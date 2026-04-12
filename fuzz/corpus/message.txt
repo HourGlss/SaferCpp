@@ -1,0 +1,2 @@
+type=telemetry,id=seed-001,value=42
+

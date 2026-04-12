@@ -1,0 +1,10 @@
+project_name=@PROJECT_NAME@
+project_version=@PROJECT_VERSION@
+compiler_id=@CMAKE_CXX_COMPILER_ID@
+compiler_version=@CMAKE_CXX_COMPILER_VERSION@
+cxx_standard=@CMAKE_CXX_STANDARD@
+generator=@CMAKE_GENERATOR@
+coverage_supported=@SAFERC_COVERAGE_SUPPORTED@
+sanitizers=@SAFERC_SANITIZER_LABEL@
+build_type=@CMAKE_BUILD_TYPE@
+

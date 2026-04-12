@@ -1,0 +1,44 @@
+name: deep-quality
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 8 * * 1'
+
+jobs:
+  deep-quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deep-check toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang clang-tidy clang-format llvm lld doxygen
+          echo "CC=clang" >> "$GITHUB_ENV"
+          echo "CXX=clang++" >> "$GITHUB_ENV"
+
+      - name: Run canonical quality report in deep mode
+        run: ./scripts/quality.sh --no-progress --deep
+
+      - name: Run mutation testing
+        run: ./scripts/mutation.sh
+
+      - name: Build ASan/UBSan preset
+        run: |
+          cmake --preset asan-ubsan
+          cmake --build --preset asan-ubsan
+
+      - name: Build TSan preset
+        run: |
+          cmake --preset tsan
+          cmake --build --preset tsan || true
+
+      - name: Upload deep report artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deep-quality-report
+          path: |
+            reports/latest
+            reports/mutation
+

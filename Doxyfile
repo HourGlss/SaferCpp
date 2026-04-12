@@ -1,0 +1,11 @@
+PROJECT_NAME           = SaferCpp
+OUTPUT_DIRECTORY       = reports/latest/raw/doxygen
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+RECURSIVE              = YES
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = NO
+INPUT                  = include README.md docs/usage.md
+FILE_PATTERNS          = *.hpp *.md
+USE_MDFILE_AS_MAINPAGE = README.md
+

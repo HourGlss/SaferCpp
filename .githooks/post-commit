@@ -1,0 +1,18 @@
+#!/usr/bin/env sh
+set +e
+
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+if [ -z "$REPO_ROOT" ]; then
+  exit 0
+fi
+
+if command -v pwsh >/dev/null 2>&1; then
+  pwsh -NoLogo -NoProfile -File "$REPO_ROOT/scripts/quality.ps1" -NoProgress >/dev/null 2>&1 || true
+elif command -v powershell >/dev/null 2>&1; then
+  powershell -NoLogo -NoProfile -File "$REPO_ROOT/scripts/quality.ps1" -NoProgress >/dev/null 2>&1 || true
+else
+  sh "$REPO_ROOT/scripts/quality.sh" --no-progress >/dev/null 2>&1 || true
+fi
+
+exit 0
+

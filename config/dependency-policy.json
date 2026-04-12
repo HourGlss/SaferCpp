@@ -1,0 +1,23 @@
+{
+  "pinned_dependency_expectation": "Prefer pinned tool versions in CI and avoid unreviewed transitive additions.",
+  "allowed_dependency_sources": [
+    "github releases",
+    "system package manager",
+    "compiler toolchain distribution"
+  ],
+  "allowed_runtime_dependency_groups": [
+    "standard library only"
+  ],
+  "allowed_quality_tool_dependency_groups": [
+    "cmake",
+    "ctest",
+    "clang-format",
+    "clang-tidy",
+    "llvm-cov",
+    "llvm-profdata",
+    "osv-scanner",
+    "doxygen",
+    "mull"
+  ]
+}
+

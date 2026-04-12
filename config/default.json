@@ -1,0 +1,7 @@
+{
+  "service_name": "safercpp-smoke",
+  "iterations": 25,
+  "max_message_bytes": 256,
+  "emit_metrics": true
+}
+

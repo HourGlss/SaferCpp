@@ -1,0 +1,14 @@
+{
+  "reference_environment": {
+    "os": "windows-or-linux",
+    "cpu": "developer-laptop-or-github-runner",
+    "notes": "Budgets are advisory and should be tuned by downstream repositories."
+  },
+  "average_latency_ms_budget": 2.0,
+  "p95_latency_ms_budget": 4.0,
+  "hot_path_budgets_ms": {
+    "ingest_message": 1.25
+  },
+  "peak_memory_bytes_budget": 33554432
+}
+
