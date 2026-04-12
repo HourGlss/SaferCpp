@@ -142,6 +142,7 @@ get_filename_component(CMAKE_BIN_DIR "${CMAKE_COMMAND}" DIRECTORY)
 find_program(CPACK_EXE NAMES cpack cpack.exe HINTS "${CMAKE_BIN_DIR}" NO_DEFAULT_PATH)
 find_program(CLANG_FORMAT_EXE clang-format)
 find_program(CLANG_TIDY_EXE clang-tidy)
+find_program(OCLINT_EXE oclint)
 if(NOT CPACK_EXE)
     find_program(CPACK_EXE cpack)
 endif()
@@ -152,6 +153,7 @@ find_program(LLVM_COV_EXE llvm-cov)
 
 set(HAS_CLANG_FORMAT 0)
 set(HAS_CLANG_TIDY 0)
+set(HAS_OCLINT 0)
 set(HAS_CPACK 0)
 set(HAS_DOXYGEN 0)
 set(HAS_OSV_SCANNER 0)
@@ -162,6 +164,9 @@ if(CLANG_FORMAT_EXE)
 endif()
 if(CLANG_TIDY_EXE)
     set(HAS_CLANG_TIDY 1)
+endif()
+if(OCLINT_EXE)
+    set(HAS_OCLINT 1)
 endif()
 if(CPACK_EXE)
     set(HAS_CPACK 1)
@@ -191,6 +196,7 @@ set(QUALITY_BENCH_EXIT 1)
 set(QUALITY_CLANG_FORMAT_EXIT 1)
 set(QUALITY_CLANG_TIDY_EXIT 1)
 set(QUALITY_CLANG_TIDY_SECURITY_EXIT 1)
+set(QUALITY_OCLINT_EXIT 1)
 set(QUALITY_DOXYGEN_EXIT 1)
 set(QUALITY_OSV_EXIT 1)
 
@@ -378,6 +384,41 @@ else()
     )
 endif()
 
+if(OCLINT_EXE AND EXISTS "${QUALITY_BUILD_DIR}/compile_commands.json" AND QUALITY_TIDY_FILES)
+    run_capture(
+        QUALITY_OCLINT_EXIT
+        "${QUALITY_RAW_DIR}/oclint-stdout.txt"
+        "${QUALITY_RAW_DIR}/oclint-stderr.txt"
+        "${OCLINT_EXE}"
+        -p "${QUALITY_BUILD_DIR}"
+        -report-type pmd
+        -o "${QUALITY_RAW_DIR}/oclint-complexity.xml"
+        -no-analytics
+        -max-priority-1 999999
+        -max-priority-2 999999
+        -max-priority-3 999999
+        -rc CYCLOMATIC_COMPLEXITY=0
+        -rc LONG_METHOD=0
+        ${QUALITY_TIDY_FILES}
+    )
+    if(NOT EXISTS "${QUALITY_RAW_DIR}/oclint-complexity.xml")
+        file(WRITE
+            "${QUALITY_RAW_DIR}/oclint-complexity.xml"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<pmd version=\"oclint-missing-report\"></pmd>\n"
+        )
+    endif()
+else()
+    write_placeholder(
+        "${QUALITY_RAW_DIR}/oclint-stdout.txt"
+        "${QUALITY_RAW_DIR}/oclint-stderr.txt"
+        "OCLint was not available or compile_commands.json was missing."
+    )
+    file(WRITE
+        "${QUALITY_RAW_DIR}/oclint-complexity.xml"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<pmd version=\"oclint-unavailable\"></pmd>\n"
+    )
+endif()
+
 if(DOXYGEN_EXE)
     run_capture(
         QUALITY_DOXYGEN_EXIT
@@ -467,6 +508,8 @@ file(APPEND "${QUALITY_RAW_DIR}/command-metadata.txt"
     "clang_tidy_exit=${QUALITY_CLANG_TIDY_EXIT}\n"
     "clang_tidy_security_available=${HAS_CLANG_TIDY}\n"
     "clang_tidy_security_exit=${QUALITY_CLANG_TIDY_SECURITY_EXIT}\n"
+    "oclint_available=${HAS_OCLINT}\n"
+    "oclint_exit=${QUALITY_OCLINT_EXIT}\n"
     "cpack_available=${HAS_CPACK}\n"
     "doxygen_available=${HAS_DOXYGEN}\n"
     "osv_scanner_available=${HAS_OSV_SCANNER}\n"

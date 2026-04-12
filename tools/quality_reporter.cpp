@@ -158,6 +158,10 @@ struct SourceAnalysis {
     double worst_function_grade_average{100.0};
     double per_file_grade_average{100.0};
     double files_without_severe_hotspots_pct{100.0};
+    int oclint_function_count{0};
+    int heuristic_completion_count{0};
+    std::string complexity_evidence_engine{"heuristic"};
+    std::vector<FunctionInfo> functions;
     std::vector<FunctionInfo> hotspots;
 };
 
@@ -1264,12 +1268,89 @@ int control_flow_cost(const std::string& line) {
            count_matches(line, std::regex(R"(\?)"));
 }
 
+double function_grade(const int complexity, const int line_count) {
+    return std::max(0.0,
+                    100.0 - static_cast<double>(std::max(0, complexity - 1) * 5) -
+                        static_cast<double>(std::max(0, line_count - 30)));
+}
+
+void refresh_function_severity(FunctionInfo& function) {
+    function.grade = function_grade(function.complexity, function.line_count);
+    function.severe = function.complexity >= 15 || function.line_count >= 100 || function.grade < 50.0;
+}
+
+std::string function_key(const std::string& file, const int start_line) {
+    return file + ":" + std::to_string(start_line);
+}
+
+void summarize_complexity(SourceAnalysis& analysis) {
+    std::map<std::string, std::vector<FunctionInfo>> per_file_functions;
+    for (const auto& function : analysis.functions) {
+        per_file_functions[function.file].push_back(function);
+    }
+
+    analysis.hotspots.clear();
+    analysis.function_count = static_cast<int>(analysis.functions.size());
+    analysis.per_file_grade_average = 100.0;
+    analysis.files_without_severe_hotspots_pct = 100.0;
+    analysis.worst_function_grade_average = 100.0;
+
+    std::vector<double> file_grades;
+    int files_without_severe = 0;
+    for (const auto& [file, functions] : per_file_functions) {
+        (void)file;
+        if (functions.empty()) {
+            file_grades.push_back(100.0);
+            ++files_without_severe;
+            continue;
+        }
+
+        bool severe_in_file = false;
+        double grade_sum = 0.0;
+        for (const auto& function : functions) {
+            grade_sum += function.grade;
+            if (function.severe) {
+                severe_in_file = true;
+            }
+        }
+        file_grades.push_back(grade_sum / static_cast<double>(functions.size()));
+        if (!severe_in_file) {
+            ++files_without_severe;
+        }
+    }
+
+    if (!file_grades.empty()) {
+        analysis.per_file_grade_average =
+            std::accumulate(file_grades.begin(), file_grades.end(), 0.0) / static_cast<double>(file_grades.size());
+        analysis.files_without_severe_hotspots_pct =
+            100.0 * static_cast<double>(files_without_severe) / static_cast<double>(file_grades.size());
+    }
+
+    std::sort(analysis.functions.begin(), analysis.functions.end(), [](const FunctionInfo& lhs, const FunctionInfo& rhs) {
+        if (lhs.grade != rhs.grade) {
+            return lhs.grade < rhs.grade;
+        }
+        if (lhs.complexity != rhs.complexity) {
+            return lhs.complexity > rhs.complexity;
+        }
+        return lhs.line_count > rhs.line_count;
+    });
+
+    const std::size_t hotspot_count = std::min<std::size_t>(5, analysis.functions.size());
+    double worst_sum = 0.0;
+    for (std::size_t index = 0; index < hotspot_count; ++index) {
+        analysis.hotspots.push_back(analysis.functions[index]);
+        worst_sum += analysis.functions[index].grade;
+    }
+    if (hotspot_count > 0) {
+        analysis.worst_function_grade_average = worst_sum / static_cast<double>(hotspot_count);
+    }
+}
+
 SourceAnalysis analyze_source(const fs::path& source_root) {
     SourceAnalysis analysis;
     const auto files = collect_source_files(source_root);
     analysis.scored_files = static_cast<int>(files.size());
-
-    std::map<std::string, std::vector<FunctionInfo>> per_file_functions;
 
     for (const auto& path : files) {
         const std::string text = read_text(path);
@@ -1351,12 +1432,8 @@ SourceAnalysis analyze_source(const fs::path& source_root) {
                     function.start_line = current_start;
                     function.line_count = current_lines;
                     function.complexity = current_complexity;
-                    function.grade = std::max(0.0,
-                                              100.0 - static_cast<double>(std::max(0, current_complexity - 1) * 5) -
-                                                  static_cast<double>(std::max(0, current_lines - 30)));
-                    function.severe =
-                        function.complexity >= 15 || function.line_count >= 100 || function.grade < 50.0;
-                    per_file_functions[relative].push_back(function);
+                    refresh_function_severity(function);
+                    analysis.functions.push_back(function);
                     inside_function = false;
                     current_name.clear();
                     current_start = 0;
@@ -1367,63 +1444,112 @@ SourceAnalysis analyze_source(const fs::path& source_root) {
             }
         }
     }
+    summarize_complexity(analysis);
+    return analysis;
+}
 
-    std::vector<FunctionInfo> all_functions;
-    std::vector<double> file_grades;
-    int files_without_severe = 0;
+std::string xml_unescape(std::string value) {
+    struct Entity {
+        const char* encoded;
+        const char* decoded;
+    };
+    constexpr std::array<Entity, 5> entities{{
+        {"&lt;", "<"},
+        {"&gt;", ">"},
+        {"&quot;", "\""},
+        {"&apos;", "'"},
+        {"&amp;", "&"},
+    }};
 
-    for (const auto& [file, functions] : per_file_functions) {
-        (void)file;
-        if (functions.empty()) {
-            file_grades.push_back(100.0);
-            ++files_without_severe;
+    for (const auto& entity : entities) {
+        std::size_t position = 0;
+        while ((position = value.find(entity.encoded, position)) != std::string::npos) {
+            value.replace(position, std::string(entity.encoded).size(), entity.decoded);
+            position += std::string(entity.decoded).size();
+        }
+    }
+    return value;
+}
+
+bool merge_oclint_complexity(const fs::path& report_path, const fs::path& source_root, SourceAnalysis& analysis) {
+    const std::string report = read_text(report_path);
+    if (report.empty()) {
+        return false;
+    }
+
+    static const std::regex violation_pattern(
+        R"oclint(<file name="([^"]+)">\s*<violation [^>]*beginline="([0-9]+)"[^>]*rule="([^"]+)"[^>]*>\s*([\s\S]*?)\s*</violation>\s*</file>)oclint"
+    );
+    static const std::regex complexity_pattern(R"(Cyclomatic Complexity Number ([0-9]+) exceeds limit of ([0-9]+))");
+    static const std::regex line_count_pattern(R"(Method with ([0-9]+) lines exceeds limit of ([0-9]+))");
+
+    std::map<std::string, int> complexities;
+    std::map<std::string, int> line_counts;
+    std::map<std::string, FunctionInfo> merged_functions;
+
+    for (const auto& function : analysis.functions) {
+        merged_functions[function_key(function.file, function.start_line)] = function;
+    }
+
+    for (std::sregex_iterator match(report.begin(), report.end(), violation_pattern), end; match != end; ++match) {
+        const std::string file = normalize_reported_source_path(xml_unescape((*match)[1].str()), source_root);
+        if (!is_scored_production_path(file)) {
             continue;
         }
 
-        bool severe_in_file = false;
-        double grade_sum = 0.0;
-        for (const auto& function : functions) {
-            all_functions.push_back(function);
-            grade_sum += function.grade;
-            if (function.severe) {
-                severe_in_file = true;
-            }
+        int begin_line = 0;
+        try {
+            begin_line = std::stoi((*match)[2].str());
+        } catch (...) {
+            continue;
         }
-        file_grades.push_back(grade_sum / static_cast<double>(functions.size()));
-        if (!severe_in_file) {
-            ++files_without_severe;
+
+        const std::string rule = to_lower(xml_unescape((*match)[3].str()));
+        const std::string message = trim(xml_unescape((*match)[4].str()));
+        const std::string key = function_key(file, begin_line);
+        auto& function = merged_functions[key];
+        if (function.file.empty()) {
+            function.file = file;
+            function.start_line = begin_line;
+            function.name = "line_" + std::to_string(begin_line);
+        }
+
+        std::smatch value_match;
+        if (rule == "high cyclomatic complexity" && std::regex_search(message, value_match, complexity_pattern) &&
+            value_match.size() > 1) {
+            function.complexity = std::max(1, std::stoi(value_match[1].str()));
+            complexities[key] = function.complexity;
+            continue;
+        }
+        if (rule == "long method" && std::regex_search(message, value_match, line_count_pattern) &&
+            value_match.size() > 1) {
+            function.line_count = std::max(1, std::stoi(value_match[1].str()));
+            line_counts[key] = function.line_count;
         }
     }
 
-    analysis.function_count = static_cast<int>(all_functions.size());
-    if (!file_grades.empty()) {
-        analysis.per_file_grade_average =
-            std::accumulate(file_grades.begin(), file_grades.end(), 0.0) / static_cast<double>(file_grades.size());
-        analysis.files_without_severe_hotspots_pct =
-            100.0 * static_cast<double>(files_without_severe) / static_cast<double>(file_grades.size());
+    if (complexities.empty() && line_counts.empty()) {
+        return false;
     }
 
-    std::sort(all_functions.begin(), all_functions.end(), [](const FunctionInfo& lhs, const FunctionInfo& rhs) {
-        if (lhs.grade != rhs.grade) {
-            return lhs.grade < rhs.grade;
+    analysis.oclint_function_count = 0;
+    analysis.heuristic_completion_count = 0;
+    analysis.functions.clear();
+    analysis.functions.reserve(merged_functions.size());
+    for (auto& [key, function] : merged_functions) {
+        const bool has_oclint_evidence = complexities.contains(key) || line_counts.contains(key);
+        if (has_oclint_evidence) {
+            ++analysis.oclint_function_count;
+        } else {
+            ++analysis.heuristic_completion_count;
         }
-        if (lhs.complexity != rhs.complexity) {
-            return lhs.complexity > rhs.complexity;
-        }
-        return lhs.line_count > rhs.line_count;
-    });
-
-    const std::size_t hotspot_count = std::min<std::size_t>(5, all_functions.size());
-    double worst_sum = 0.0;
-    for (std::size_t index = 0; index < hotspot_count; ++index) {
-        analysis.hotspots.push_back(all_functions[index]);
-        worst_sum += all_functions[index].grade;
+        refresh_function_severity(function);
+        analysis.functions.push_back(function);
     }
-    if (hotspot_count > 0) {
-        analysis.worst_function_grade_average = worst_sum / static_cast<double>(hotspot_count);
-    }
-
-    return analysis;
+    analysis.complexity_evidence_engine =
+        analysis.heuristic_completion_count == 0 ? "oclint" : "oclint+heuristic";
+    summarize_complexity(analysis);
+    return true;
 }
 
 double clamp_score(const double value) {
@@ -1781,12 +1907,15 @@ Lane build_coverage_lane(const fs::path& raw_dir, const fs::path& source_root) {
     return lane;
 }
 
-Lane build_complexity_lane(const SourceAnalysis& analysis) {
+Lane build_complexity_lane(const std::map<std::string, std::string>& metadata, const SourceAnalysis& analysis) {
     Lane lane;
     lane.slug = "complexity";
     lane.title = "Complexity";
     lane.formula =
         "50% average worst-function grade + 30% average per-file function grade + 20% files without severe hotspots";
+
+    const bool oclint_available = metadata.contains("oclint_available") && metadata.at("oclint_available") == "1";
+    const int oclint_exit = metadata.contains("oclint_exit") ? std::stoi(metadata.at("oclint_exit")) : 1;
 
     assign_lane_score(
         lane,
@@ -1794,16 +1923,31 @@ Lane build_complexity_lane(const SourceAnalysis& analysis) {
             0.20 * analysis.files_without_severe_hotspots_pct
     );
     lane.status = analysis.function_count > 0 ? "passed" : "degraded";
-    lane.summary = "Tracked " + std::to_string(analysis.function_count) +
-                   " production functions for hotspot scoring.";
+    if (analysis.complexity_evidence_engine == "oclint") {
+        lane.summary = "Tracked " + std::to_string(analysis.function_count) +
+                       " production functions using OCLint complexity evidence.";
+    } else if (analysis.complexity_evidence_engine == "oclint+heuristic") {
+        lane.summary = "Tracked " + std::to_string(analysis.function_count) +
+                       " production functions using OCLint evidence with heuristic completion for " +
+                       std::to_string(analysis.heuristic_completion_count) + " unmatched functions.";
+    } else {
+        lane.summary = "Tracked " + std::to_string(analysis.function_count) +
+                       " production functions using the heuristic complexity fallback.";
+    }
     lane.would_fail_gate = lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"average_worst_function_grade", json_number(analysis.worst_function_grade_average)},
                     {"average_per_file_function_grade", json_number(analysis.per_file_grade_average)},
                     {"files_without_severe_hotspots_pct", json_number(analysis.files_without_severe_hotspots_pct)},
                     {"function_count", json_int(analysis.function_count)},
+                    {"evidence_engine", quote(analysis.complexity_evidence_engine)},
+                    {"oclint_function_count", json_int(analysis.oclint_function_count)},
+                    {"heuristic_completion_count", json_int(analysis.heuristic_completion_count)},
                     {"hotspots", hotspots_json(analysis.hotspots)},
                     {"scored_source_scope", std::string("[\"src/**\",\"include/**\"]")}};
-    lane.artifacts = {{"quality report", "quality-report.json"}};
+    lane.artifacts = {{"quality report", "quality-report.json"},
+                      {"oclint stdout", "raw/oclint-stdout.txt"},
+                      {"oclint stderr", "raw/oclint-stderr.txt"},
+                      {"oclint complexity xml", "raw/oclint-complexity.xml"}};
     for (const auto& hotspot : analysis.hotspots) {
         if (hotspot.severe) {
             lane.findings.push_back("Hotspot: " + hotspot.file + ":" + std::to_string(hotspot.start_line) +
@@ -1812,6 +1956,19 @@ Lane build_complexity_lane(const SourceAnalysis& analysis) {
     }
     if (analysis.function_count == 0) {
         lane.notes.push_back("No production functions were detected by the fallback complexity heuristic.");
+    } else if (analysis.complexity_evidence_engine == "oclint") {
+        lane.notes.push_back("OCLint PMD output is the primary complexity evidence for this run.");
+    } else if (analysis.complexity_evidence_engine == "oclint+heuristic") {
+        lane.notes.push_back("OCLint evidence covered most production functions; unmatched functions retained heuristic metrics.");
+    } else if (oclint_available) {
+        lane.notes.push_back("OCLint was detected but did not yield usable complexity metrics; the heuristic fallback remained active.");
+        lane.notes.push_back("Inspect raw/oclint-stderr.txt for command failures and rule-loading issues.");
+    } else {
+        lane.notes.push_back("OCLint was not available on PATH; the heuristic fallback remained active.");
+    }
+    if (oclint_available && analysis.complexity_evidence_engine != "oclint" &&
+        analysis.complexity_evidence_engine != "oclint+heuristic" && oclint_exit != 0) {
+        lane.notes.push_back("OCLint exited with code " + std::to_string(oclint_exit) + ".");
     }
     return lane;
 }
@@ -2582,14 +2739,19 @@ int main(int argc, char** argv) {
     const auto raw_dir = args.report_root / "raw";
     const auto metadata = parse_key_values(raw_dir / "command-metadata.txt");
     const auto build_info = parse_key_values(raw_dir / "build-info.txt");
-    const SourceAnalysis source_analysis = analyze_source(args.source_root);
+    SourceAnalysis source_analysis = analyze_source(args.source_root);
+    if (!merge_oclint_complexity(raw_dir / "oclint-complexity.xml", args.source_root, source_analysis)) {
+        source_analysis.complexity_evidence_engine = "heuristic";
+        source_analysis.oclint_function_count = 0;
+        source_analysis.heuristic_completion_count = source_analysis.function_count;
+    }
 
     Lane buildability = build_buildability_lane(args, metadata, build_info);
     Lane static_correctness = build_static_lane(raw_dir, metadata);
     Lane dynamic_correctness = build_dynamic_lane(raw_dir, metadata);
     Lane adversarial = build_adversarial_lane(raw_dir, args.source_root, metadata);
     Lane coverage = build_coverage_lane(raw_dir, args.source_root);
-    Lane complexity = build_complexity_lane(source_analysis);
+    Lane complexity = build_complexity_lane(metadata, source_analysis);
     Lane clean_code = build_clean_code_lane(source_analysis, static_correctness);
     Lane performance = build_performance_lane(args);
     Lane security = build_security_lane(raw_dir, metadata);

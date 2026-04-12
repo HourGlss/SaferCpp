@@ -18,6 +18,14 @@ The wrappers both call the canonical generator:
 cmake -P scripts/quality.cmake
 ```
 
+Optional complexity-tool bootstrap helpers:
+
+- `./scripts/install-oclint.sh`
+- `.\scripts\install-oclint.ps1`
+
+When `oclint` is on `PATH`, the complexity lane consumes `reports/latest/raw/oclint-complexity.xml`
+before falling back to the built-in heuristic.
+
 ## What The Sample Runtime Does
 
 The sample application accepts a small JSON config, ingests deterministic message payloads,
@@ -42,4 +50,3 @@ Deep checks are intentionally separate from per-commit quality:
 
 The base template does not reject commits for weak scores. It records the evidence and marks
 `would_fail_gate` so derived repositories can enforce stricter policy later.
-

@@ -39,6 +39,7 @@ Optional deep workflows also retain:
 Routine reports also retain:
 
 - `reports/latest/raw/fuzz-targets.json`
+- `reports/latest/raw/oclint-complexity.xml`
 - `reports/latest/runtime/telemetry.png`
 
 ## Governance Model
@@ -49,9 +50,15 @@ Routine reports also retain:
 - Stable artifact names for machine and operator inspection
 - Source-scoped structural scoring limited to `src/` and production headers
 - Tests, fuzzing, and benchmarks treated as evidence, not scored source
+- OCLint-backed complexity scoring when `oclint` is available, with the previous heuristic retained as fallback
 - Non-blocking critical coverage thresholds and reached-file fuzz evidence in the JSON report
 - Mutation testing surfaced as a deep lane when `reports/mutation/summary.json` exists
 - Routine checks for fast feedback and deep checks for mutation, sanitizers, and extended fuzzing
+
+Optional tool bootstrap helpers:
+
+- `./scripts/install-oclint.sh`
+- `.\scripts\install-oclint.ps1`
 
 Operator guidance lives in [docs/usage.md](docs/usage.md), [docs/reporting.md](docs/reporting.md),
 [docs/debug-handoff.md](docs/debug-handoff.md), and [docs/porting.md](docs/porting.md).

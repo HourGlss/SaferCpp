@@ -15,6 +15,7 @@ The quality pipeline writes stable paths under `reports/`:
 Routine runs also retain target-level and runtime diagnostics evidence:
 
 - `reports/latest/raw/fuzz-targets.json`
+- `reports/latest/raw/oclint-complexity.xml`
 - `reports/latest/runtime/telemetry.png`
 
 ## Evidence Rules
@@ -24,6 +25,7 @@ Routine runs also retain target-level and runtime diagnostics evidence:
 - Structural scoring is limited to `src/` and public production headers with real logic.
 - Tests, fuzzing, and benchmarks contribute evidence but are excluded from cleanliness and hotspot scoring.
 - JSON is the canonical machine-readable report; HTML mirrors the same lane content for operators.
+- The complexity lane prefers OCLint PMD output when `oclint` is available, and records when it had to fall back.
 
 ## Lane Model
 
@@ -43,6 +45,7 @@ Each lane records:
 - `artifacts`
 
 Hotspots remain visible in JSON under complexity metrics and findings. They are not HTML-only.
+Complexity metrics also record which evidence engine was used: `oclint`, `oclint+heuristic`, or `heuristic`.
 
 Lane artifacts are named maps, not anonymous arrays, so downstream automation can link evidence
 without guessing file intent.

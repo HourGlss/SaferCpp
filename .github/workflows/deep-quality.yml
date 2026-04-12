@@ -18,6 +18,10 @@ jobs:
           echo "CC=clang" >> "$GITHUB_ENV"
           echo "CXX=clang++" >> "$GITHUB_ENV"
 
+      - name: Install OCLint for complexity analysis
+        continue-on-error: true
+        run: ./scripts/install-oclint.sh
+
       - name: Run mutation testing
         run: ./scripts/mutation.sh
 

@@ -16,8 +16,8 @@ Recommended handoff order:
 - Test regressions: inspect `ctest-*` and `ctest-junit.xml`.
 - Fuzz regressions: inspect `fuzz-*` and retained corpora under `fuzz/corpus/`.
 - Coverage issues: inspect `coverage.json`, `coverage-summary.txt`, and `coverage.xml`.
+- Complexity issues: inspect `oclint-*` and `oclint-complexity.xml`.
 - Security issues: inspect `osv-scanner.json` and `clang-tidy-security-*`.
 
 The template intentionally retains degraded-tool notes so operators can distinguish "tool missing"
 from "tool found problems".
-
