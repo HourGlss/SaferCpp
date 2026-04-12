@@ -54,7 +54,18 @@ function(write_fallback_report)
         "    \"summary\": \"quality_reporter could not be executed; inspect raw artifacts.\",\n"
         "    \"would_fail_gate\": true\n"
         "  },\n"
-        "  \"quality_vector\": [],\n"
+        "  \"quality_vector\": {\n"
+        "    \"buildability\": 0,\n"
+        "    \"static_correctness\": null,\n"
+        "    \"dynamic_correctness\": null,\n"
+        "    \"adversarial_robustness\": null,\n"
+        "    \"performance\": null,\n"
+        "    \"resource_efficiency\": null,\n"
+        "    \"maintainability\": null,\n"
+        "    \"security_and_supply_chain\": null,\n"
+        "    \"documentation_and_explainability\": null,\n"
+        "    \"operational_diagnosability\": null\n"
+        "  },\n"
         "  \"lanes\": [\n"
         "    {\n"
         "      \"slug\": \"buildability\",\n"
@@ -68,7 +79,10 @@ function(write_fallback_report)
         "      \"metrics\": {},\n"
         "      \"findings\": [\"Inspect reports/latest/raw/ for configure and build evidence.\"],\n"
         "      \"notes\": [\"quality_reporter did not build or run.\"],\n"
-        "      \"artifacts\": [\"raw/cmake-configure-stdout.txt\", \"raw/cmake-build-stdout.txt\"]\n"
+        "      \"artifacts\": {\n"
+        "        \"configure stdout\": \"raw/cmake-configure-stdout.txt\",\n"
+        "        \"build stdout\": \"raw/cmake-build-stdout.txt\"\n"
+        "      }\n"
         "    }\n"
         "  ],\n"
         "  \"known_gaps\": [\n"
@@ -83,6 +97,7 @@ function(write_fallback_report)
         "    \"json\": \"quality-report.json\",\n"
         "    \"html\": \"index.html\",\n"
         "    \"png\": \"score-summary.png\",\n"
+        "    \"score_chart\": \"score-summary.png\",\n"
         "    \"raw_dir\": \"raw\",\n"
         "    \"runtime_dir\": \"runtime\"\n"
         "  }\n"
@@ -171,6 +186,7 @@ set(QUALITY_TESTS_EXIT 1)
 set(QUALITY_SMOKE_EXIT 1)
 set(QUALITY_PACKAGE_EXIT 1)
 set(QUALITY_FUZZ_EXIT 1)
+set(QUALITY_FUZZ_JUNIT_EXIT 1)
 set(QUALITY_BENCH_EXIT 1)
 set(QUALITY_CLANG_FORMAT_EXIT 1)
 set(QUALITY_CLANG_TIDY_EXIT 1)
@@ -259,7 +275,15 @@ if(EXISTS "${QUALITY_FUZZ_EXE}")
         QUALITY_FUZZ_EXIT
         "${QUALITY_RAW_DIR}/fuzz-stdout.txt"
         "${QUALITY_RAW_DIR}/fuzz-stderr.txt"
-        "${CMAKE_COMMAND}" -E env "LLVM_PROFILE_FILE=${QUALITY_RAW_DIR}/coverage-fuzz.profraw" "${CMAKE_CTEST_COMMAND}"
+        "${CMAKE_COMMAND}" -E env "LLVM_PROFILE_FILE=${QUALITY_RAW_DIR}/coverage-fuzz.profraw" "${QUALITY_FUZZ_EXE}"
+        --corpus "${QUALITY_SOURCE_ROOT}/fuzz/corpus"
+        --report "${QUALITY_RAW_DIR}/fuzz-targets.json"
+    )
+    run_capture(
+        QUALITY_FUZZ_JUNIT_EXIT
+        "${QUALITY_RAW_DIR}/fuzz-junit-stdout.txt"
+        "${QUALITY_RAW_DIR}/fuzz-junit-stderr.txt"
+        "${CMAKE_CTEST_COMMAND}"
         --test-dir "${QUALITY_BUILD_DIR}"
         -C "${QUALITY_BUILD_CONFIGURATION}"
         -R saferc.adversarial
@@ -268,6 +292,7 @@ if(EXISTS "${QUALITY_FUZZ_EXE}")
     )
 else()
     write_placeholder("${QUALITY_RAW_DIR}/fuzz-stdout.txt" "${QUALITY_RAW_DIR}/fuzz-stderr.txt" "Adversarial smoke binary was not available.")
+    write_placeholder("${QUALITY_RAW_DIR}/fuzz-junit-stdout.txt" "${QUALITY_RAW_DIR}/fuzz-junit-stderr.txt" "Adversarial JUnit execution was not available.")
 endif()
 
 if(EXISTS "${QUALITY_BENCH_EXE}")
@@ -432,6 +457,7 @@ file(WRITE "${QUALITY_RAW_DIR}/command-metadata.txt"
     "smoke_exit=${QUALITY_SMOKE_EXIT}\n"
     "package_exit=${QUALITY_PACKAGE_EXIT}\n"
     "fuzz_exit=${QUALITY_FUZZ_EXIT}\n"
+    "fuzz_junit_exit=${QUALITY_FUZZ_JUNIT_EXIT}\n"
     "bench_exit=${QUALITY_BENCH_EXIT}\n"
     "clang_format_available=${HAS_CLANG_FORMAT}\n"
 )

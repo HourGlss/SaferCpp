@@ -18,11 +18,11 @@ jobs:
           echo "CC=clang" >> "$GITHUB_ENV"
           echo "CXX=clang++" >> "$GITHUB_ENV"
 
-      - name: Run canonical quality report in deep mode
-        run: ./scripts/quality.sh --no-progress --deep
-
       - name: Run mutation testing
         run: ./scripts/mutation.sh
+
+      - name: Run canonical quality report in deep mode
+        run: ./scripts/quality.sh --no-progress --deep
 
       - name: Build ASan/UBSan preset
         run: |
@@ -41,4 +41,3 @@ jobs:
           path: |
             reports/latest
             reports/mutation
-

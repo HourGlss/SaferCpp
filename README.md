@@ -36,6 +36,11 @@ Optional deep workflows also retain:
 
 - `reports/mutation/summary.json`
 
+Routine reports also retain:
+
+- `reports/latest/raw/fuzz-targets.json`
+- `reports/latest/runtime/telemetry.png`
+
 ## Governance Model
 
 - One canonical report generator: `cmake -P scripts/quality.cmake`
@@ -44,8 +49,9 @@ Optional deep workflows also retain:
 - Stable artifact names for machine and operator inspection
 - Source-scoped structural scoring limited to `src/` and production headers
 - Tests, fuzzing, and benchmarks treated as evidence, not scored source
+- Non-blocking critical coverage thresholds and reached-file fuzz evidence in the JSON report
+- Mutation testing surfaced as a deep lane when `reports/mutation/summary.json` exists
 - Routine checks for fast feedback and deep checks for mutation, sanitizers, and extended fuzzing
 
 Operator guidance lives in [docs/usage.md](docs/usage.md), [docs/reporting.md](docs/reporting.md),
 [docs/debug-handoff.md](docs/debug-handoff.md), and [docs/porting.md](docs/porting.md).
-

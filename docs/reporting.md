@@ -12,6 +12,11 @@ The quality pipeline writes stable paths under `reports/`:
 - `reports/history/<commit-or-timestamp>/`
 - `reports/mutation/summary.json` when mutation testing runs
 
+Routine runs also retain target-level and runtime diagnostics evidence:
+
+- `reports/latest/raw/fuzz-targets.json`
+- `reports/latest/runtime/telemetry.png`
+
 ## Evidence Rules
 
 - Build, test, smoke, packaging, lint, and scan commands always retain stdout and stderr artifacts.
@@ -39,3 +44,27 @@ Each lane records:
 
 Hotspots remain visible in JSON under complexity metrics and findings. They are not HTML-only.
 
+Lane artifacts are named maps, not anonymous arrays, so downstream automation can link evidence
+without guessing file intent.
+
+## Report Model
+
+The top-level JSON keeps these stable sections:
+
+- `metadata`
+- `overall`
+- `quality_vector`
+- `lanes`
+- `known_gaps`
+- `planned_deep_checks`
+- `artifacts`
+
+`quality_vector` is a named dimension map rather than a lane list. Mutation testing is retained as a
+deep lane in `lanes`, but it does not contribute to the weighted routine `overall` score.
+
+## Coverage And Adversarial Evidence
+
+- Coverage metrics stay scoped to production files under `src/` and production headers under `include/`.
+- The coverage lane retains per-file entries and non-blocking critical-file thresholds for core runtime modules.
+- The adversarial lane records fuzz target metadata and reached production files when coverage artifacts exist.
+- Missing coverage tooling degrades the lane honestly; it does not fake reached files or thresholds.

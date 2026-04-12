@@ -12,6 +12,7 @@
 #include <optional>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,19 +26,24 @@ struct Metric {
     std::string json_value;
 };
 
+struct Artifact {
+    std::string label;
+    std::string path;
+};
+
 struct Lane {
     std::string slug;
     std::string title;
     std::string status;
-    double score{0.0};
-    std::string grade;
+    std::optional<double> score{};
+    std::optional<std::string> grade{};
     std::string formula;
     std::string summary;
     bool would_fail_gate{false};
     std::vector<Metric> metrics;
     std::vector<std::string> findings;
     std::vector<std::string> notes;
-    std::vector<std::string> artifacts;
+    std::vector<Artifact> artifacts;
 };
 
 struct CoverageMetrics {
@@ -45,6 +51,23 @@ struct CoverageMetrics {
     double line{0.0};
     double functions{0.0};
     double regions{0.0};
+};
+
+struct CoverageFileMetrics {
+    std::string path;
+    double line{0.0};
+    double functions{0.0};
+    double regions{0.0};
+    std::optional<double> line_threshold{};
+    std::optional<double> function_threshold{};
+    bool would_fail_gate{false};
+};
+
+struct CoverageReport {
+    CoverageMetrics totals{};
+    std::vector<CoverageFileMetrics> per_file;
+    std::vector<std::string> reached_files;
+    std::vector<std::string> critical_findings;
 };
 
 struct JUnitMetrics {
@@ -70,6 +93,46 @@ struct BudgetMetrics {
     std::string hot_path_name{"ingest_message"};
     double hot_path_latency_ms_budget{0.0};
     double peak_memory_bytes_budget{0.0};
+};
+
+struct FuzzTargetInfo {
+    std::string name;
+    std::string ingress;
+    int corpus_file_count{0};
+    int generated_case_count{0};
+    int executed_case_count{0};
+    std::vector<std::string> corpus_files;
+};
+
+struct FuzzReport {
+    bool available{false};
+    std::vector<FuzzTargetInfo> targets;
+};
+
+struct MutationSummary {
+    bool artifact_present{false};
+    bool completed{false};
+    std::optional<double> score{};
+    int killed{0};
+    int survived{0};
+    int suspicious{0};
+    int timed_out{0};
+    std::vector<std::string> notes;
+    std::string summary;
+    std::vector<Artifact> artifacts;
+};
+
+struct DiagnosticsSummary {
+    bool bundle_present{false};
+    bool valid_json{false};
+    bool timings_present{false};
+    bool findings_present{false};
+    std::string service_name;
+    std::string generated_at;
+    double average_latency_ms{0.0};
+    double p95_latency_ms{0.0};
+    double hot_path_latency_ms{0.0};
+    double total_duration_ms{0.0};
 };
 
 struct FunctionInfo {
@@ -105,6 +168,13 @@ struct CliArgs {
     std::string history_label{"manual"};
     bool deep_mode{false};
 };
+
+struct CoverageThreshold {
+    double line{0.0};
+    double function{0.0};
+};
+
+bool write_telemetry_png(const fs::path& path, const DiagnosticsSummary& summary);
 
 constexpr double kAdvisoryGateScore = 70.0;
 
@@ -222,6 +292,383 @@ std::string json_string_array(const Container& values) {
     return output.str();
 }
 
+struct JsonValue {
+    enum class Kind {
+        null_value,
+        boolean,
+        number,
+        string,
+        array,
+        object,
+    };
+
+    Kind kind{Kind::null_value};
+    bool boolean_value{false};
+    double number_value{0.0};
+    std::string string_value;
+    std::vector<JsonValue> array_value;
+    std::map<std::string, JsonValue> object_value;
+
+    [[nodiscard]] bool is_object() const { return kind == Kind::object; }
+    [[nodiscard]] bool is_array() const { return kind == Kind::array; }
+    [[nodiscard]] bool is_string() const { return kind == Kind::string; }
+    [[nodiscard]] bool is_number() const { return kind == Kind::number; }
+    [[nodiscard]] bool is_boolean() const { return kind == Kind::boolean; }
+    [[nodiscard]] const JsonValue* get(std::string_view key) const {
+        if (!is_object()) {
+            return nullptr;
+        }
+        const auto found = object_value.find(std::string(key));
+        return found == object_value.end() ? nullptr : &found->second;
+    }
+    [[nodiscard]] const JsonValue* at(const std::size_t index) const {
+        if (!is_array() || index >= array_value.size()) {
+            return nullptr;
+        }
+        return &array_value[index];
+    }
+};
+
+class JsonParser {
+  public:
+    explicit JsonParser(std::string_view text) : text_(text) {}
+
+    JsonValue parse() {
+        skip_whitespace();
+        JsonValue value = parse_value();
+        skip_whitespace();
+        if (position_ != text_.size()) {
+            throw std::runtime_error("trailing JSON content");
+        }
+        return value;
+    }
+
+  private:
+    std::string_view text_;
+    std::size_t position_{0};
+
+    [[nodiscard]] char peek() const {
+        return position_ < text_.size() ? text_[position_] : '\0';
+    }
+
+    char consume() {
+        if (position_ >= text_.size()) {
+            throw std::runtime_error("unexpected end of JSON");
+        }
+        return text_[position_++];
+    }
+
+    void skip_whitespace() {
+        while (position_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[position_])) != 0) {
+            ++position_;
+        }
+    }
+
+    void expect(std::string_view token) {
+        if (text_.substr(position_, token.size()) != token) {
+            throw std::runtime_error("unexpected JSON token");
+        }
+        position_ += token.size();
+    }
+
+    static void append_codepoint(std::string& output, const unsigned int codepoint) {
+        if (codepoint <= 0x7FU) {
+            output.push_back(static_cast<char>(codepoint));
+        } else if (codepoint <= 0x7FFU) {
+            output.push_back(static_cast<char>(0xC0U | ((codepoint >> 6U) & 0x1FU)));
+            output.push_back(static_cast<char>(0x80U | (codepoint & 0x3FU)));
+        } else {
+            output.push_back(static_cast<char>(0xE0U | ((codepoint >> 12U) & 0x0FU)));
+            output.push_back(static_cast<char>(0x80U | ((codepoint >> 6U) & 0x3FU)));
+            output.push_back(static_cast<char>(0x80U | (codepoint & 0x3FU)));
+        }
+    }
+
+    JsonValue parse_value() {
+        skip_whitespace();
+        const char current = peek();
+        if (current == '{') {
+            return parse_object();
+        }
+        if (current == '[') {
+            return parse_array();
+        }
+        if (current == '"') {
+            JsonValue value;
+            value.kind = JsonValue::Kind::string;
+            value.string_value = parse_string();
+            return value;
+        }
+        if (current == '-' || std::isdigit(static_cast<unsigned char>(current)) != 0) {
+            JsonValue value;
+            value.kind = JsonValue::Kind::number;
+            value.number_value = parse_number();
+            return value;
+        }
+        if (current == 't') {
+            expect("true");
+            JsonValue value;
+            value.kind = JsonValue::Kind::boolean;
+            value.boolean_value = true;
+            return value;
+        }
+        if (current == 'f') {
+            expect("false");
+            JsonValue value;
+            value.kind = JsonValue::Kind::boolean;
+            value.boolean_value = false;
+            return value;
+        }
+        if (current == 'n') {
+            expect("null");
+            return {};
+        }
+        throw std::runtime_error("unsupported JSON value");
+    }
+
+    JsonValue parse_object() {
+        JsonValue object;
+        object.kind = JsonValue::Kind::object;
+        consume();
+        skip_whitespace();
+        if (peek() == '}') {
+            consume();
+            return object;
+        }
+        while (true) {
+            skip_whitespace();
+            const std::string key = parse_string();
+            skip_whitespace();
+            if (consume() != ':') {
+                throw std::runtime_error("expected ':' in object");
+            }
+            skip_whitespace();
+            object.object_value.emplace(key, parse_value());
+            skip_whitespace();
+            const char next = consume();
+            if (next == '}') {
+                break;
+            }
+            if (next != ',') {
+                throw std::runtime_error("expected ',' or '}' in object");
+            }
+        }
+        return object;
+    }
+
+    JsonValue parse_array() {
+        JsonValue array;
+        array.kind = JsonValue::Kind::array;
+        consume();
+        skip_whitespace();
+        if (peek() == ']') {
+            consume();
+            return array;
+        }
+        while (true) {
+            array.array_value.push_back(parse_value());
+            skip_whitespace();
+            const char next = consume();
+            if (next == ']') {
+                break;
+            }
+            if (next != ',') {
+                throw std::runtime_error("expected ',' or ']' in array");
+            }
+            skip_whitespace();
+        }
+        return array;
+    }
+
+    std::string parse_string() {
+        if (consume() != '"') {
+            throw std::runtime_error("expected string");
+        }
+        std::string output;
+        while (true) {
+            const char current = consume();
+            if (current == '"') {
+                break;
+            }
+            if (current == '\\') {
+                const char escaped = consume();
+                switch (escaped) {
+                    case '"':
+                    case '\\':
+                    case '/':
+                        output.push_back(escaped);
+                        break;
+                    case 'b':
+                        output.push_back('\b');
+                        break;
+                    case 'f':
+                        output.push_back('\f');
+                        break;
+                    case 'n':
+                        output.push_back('\n');
+                        break;
+                    case 'r':
+                        output.push_back('\r');
+                        break;
+                    case 't':
+                        output.push_back('\t');
+                        break;
+                    case 'u': {
+                        if (position_ + 4 > text_.size()) {
+                            throw std::runtime_error("invalid unicode escape");
+                        }
+                        const unsigned int codepoint =
+                            static_cast<unsigned int>(std::stoul(std::string(text_.substr(position_, 4)), nullptr, 16));
+                        append_codepoint(output, codepoint);
+                        position_ += 4;
+                        break;
+                    }
+                    default:
+                        throw std::runtime_error("invalid string escape");
+                }
+                continue;
+            }
+            output.push_back(current);
+        }
+        return output;
+    }
+
+    double parse_number() {
+        const std::size_t start = position_;
+        if (peek() == '-') {
+            ++position_;
+        }
+        while (std::isdigit(static_cast<unsigned char>(peek())) != 0) {
+            ++position_;
+        }
+        if (peek() == '.') {
+            ++position_;
+            while (std::isdigit(static_cast<unsigned char>(peek())) != 0) {
+                ++position_;
+            }
+        }
+        if (peek() == 'e' || peek() == 'E') {
+            ++position_;
+            if (peek() == '+' || peek() == '-') {
+                ++position_;
+            }
+            while (std::isdigit(static_cast<unsigned char>(peek())) != 0) {
+                ++position_;
+            }
+        }
+        return std::stod(std::string(text_.substr(start, position_ - start)));
+    }
+};
+
+std::optional<JsonValue> parse_json_text(const std::string& text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    try {
+        return JsonParser(text).parse();
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<JsonValue> parse_json_document(const fs::path& path) {
+    return parse_json_text(read_text(path));
+}
+
+std::string normalize_slashes(std::string value) {
+    std::replace(value.begin(), value.end(), '\\', '/');
+    return value;
+}
+
+std::string normalize_reported_source_path(const std::string& reported, const fs::path& source_root) {
+    std::string normalized = normalize_slashes(reported);
+    const std::string root = normalize_slashes(source_root.generic_string());
+    const std::string normalized_lower = to_lower(normalized);
+    const std::string root_lower = to_lower(root);
+    if (normalized_lower.starts_with(root_lower + "/")) {
+        normalized = normalized.substr(root.size() + 1);
+    }
+    if (normalized.starts_with("./")) {
+        normalized = normalized.substr(2);
+    }
+    return normalized;
+}
+
+bool is_scored_production_path(const std::string& normalized_path) {
+    return normalized_path.starts_with("src/") || normalized_path.starts_with("include/");
+}
+
+double percentage(const double covered, const double total) {
+    if (total <= 0.0) {
+        return 0.0;
+    }
+    return 100.0 * covered / total;
+}
+
+std::optional<double> json_number_value(const JsonValue* value) {
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    if (value->is_number()) {
+        return value->number_value;
+    }
+    if (value->is_string()) {
+        try {
+            return std::stod(value->string_value);
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+double json_number_or(const JsonValue* value, const double fallback = 0.0) {
+    return json_number_value(value).value_or(fallback);
+}
+
+int json_int_or(const JsonValue* value, const int fallback = 0) {
+    return static_cast<int>(std::lround(json_number_or(value, static_cast<double>(fallback))));
+}
+
+std::string json_string_or(const JsonValue* value, const std::string& fallback = {}) {
+    if (value == nullptr) {
+        return fallback;
+    }
+    if (value->is_string()) {
+        return value->string_value;
+    }
+    if (value->is_number()) {
+        return format_double(value->number_value);
+    }
+    if (value->is_boolean()) {
+        return value->boolean_value ? "true" : "false";
+    }
+    return fallback;
+}
+
+bool json_bool_or(const JsonValue* value, const bool fallback = false) {
+    if (value == nullptr) {
+        return fallback;
+    }
+    if (value->is_boolean()) {
+        return value->boolean_value;
+    }
+    if (value->is_number()) {
+        return std::abs(value->number_value) > 0.0001;
+    }
+    if (value->is_string()) {
+        const auto lowered = to_lower(value->string_value);
+        return lowered == "true" || lowered == "1";
+    }
+    return fallback;
+}
+
+const std::map<std::string, CoverageThreshold> kCriticalCoverageThresholds{
+    {"src/config.cpp", {75.0, 70.0}},
+    {"src/diagnostics.cpp", {80.0, 75.0}},
+    {"src/ingest.cpp", {80.0, 75.0}},
+};
+
 std::map<std::string, std::string> parse_key_values(const fs::path& path) {
     std::map<std::string, std::string> data;
     std::istringstream lines(read_text(path));
@@ -279,29 +726,124 @@ int count_matches(const std::string& text, const std::regex& pattern) {
                                           std::sregex_iterator()));
 }
 
-CoverageMetrics parse_coverage(const fs::path& path) {
-    const std::string flattened = read_text(path);
-    if (flattened.empty()) {
-        return {};
+CoverageMetrics coverage_metrics_from_summary(const JsonValue* summary) {
+    CoverageMetrics metrics;
+    if (summary == nullptr || !summary->is_object()) {
+        return metrics;
     }
 
-    CoverageMetrics metrics;
-    metrics.available = true;
-    if (const auto line = regex_number(flattened, R"("lines"\s*:\s*\{[^}]*"percent"\s*:\s*([0-9.]+))")) {
-        metrics.line = *line;
-    }
-    if (const auto functions =
-            regex_number(flattened, R"("functions"\s*:\s*\{[^}]*"percent"\s*:\s*([0-9.]+))")) {
-        metrics.functions = *functions;
-    }
-    if (const auto branches =
-            regex_number(flattened, R"("branches"\s*:\s*\{[^}]*"percent"\s*:\s*([0-9.]+))")) {
-        metrics.regions = *branches;
-    } else if (const auto regions =
-                   regex_number(flattened, R"("regions"\s*:\s*\{[^}]*"percent"\s*:\s*([0-9.]+))")) {
-        metrics.regions = *regions;
-    }
+    const auto* lines = summary->get("lines");
+    const auto* functions = summary->get("functions");
+    const auto* branches = summary->get("branches");
+    const auto* regions = summary->get("regions");
+
+    const double line_count = json_number_or(lines ? lines->get("count") : nullptr, 0.0);
+    const double line_covered = json_number_or(lines ? lines->get("covered") : nullptr, 0.0);
+    const double function_count = json_number_or(functions ? functions->get("count") : nullptr, 0.0);
+    const double function_covered = json_number_or(functions ? functions->get("covered") : nullptr, 0.0);
+    const JsonValue* region_source = branches != nullptr ? branches : regions;
+    const double region_count = json_number_or(region_source ? region_source->get("count") : nullptr, 0.0);
+    const double region_covered = json_number_or(region_source ? region_source->get("covered") : nullptr, 0.0);
+
+    metrics.available = line_count > 0.0 || function_count > 0.0 || region_count > 0.0;
+    metrics.line = percentage(line_covered, line_count);
+    metrics.functions = percentage(function_covered, function_count);
+    metrics.regions = percentage(region_covered, region_count);
     return metrics;
+}
+
+CoverageReport parse_coverage_report(const fs::path& path,
+                                     const fs::path& source_root,
+                                     const bool include_thresholds) {
+    CoverageReport report;
+    const auto parsed = parse_json_document(path);
+    if (!parsed || !parsed->is_object()) {
+        return report;
+    }
+
+    std::map<std::string, CoverageFileMetrics> per_file;
+    double total_line_count = 0.0;
+    double total_line_covered = 0.0;
+    double total_function_count = 0.0;
+    double total_function_covered = 0.0;
+    double total_region_count = 0.0;
+    double total_region_covered = 0.0;
+
+    const auto* data = parsed->get("data");
+    if (data == nullptr || !data->is_array()) {
+        return report;
+    }
+
+    for (const auto& entry : data->array_value) {
+        const auto* totals = entry.get("totals");
+        if (totals != nullptr) {
+            const auto* lines = totals->get("lines");
+            const auto* functions = totals->get("functions");
+            const auto* branches = totals->get("branches");
+            const auto* regions = totals->get("regions");
+            total_line_count += json_number_or(lines ? lines->get("count") : nullptr, 0.0);
+            total_line_covered += json_number_or(lines ? lines->get("covered") : nullptr, 0.0);
+            total_function_count += json_number_or(functions ? functions->get("count") : nullptr, 0.0);
+            total_function_covered += json_number_or(functions ? functions->get("covered") : nullptr, 0.0);
+            const JsonValue* region_source = branches != nullptr ? branches : regions;
+            total_region_count += json_number_or(region_source ? region_source->get("count") : nullptr, 0.0);
+            total_region_covered += json_number_or(region_source ? region_source->get("covered") : nullptr, 0.0);
+        }
+
+        const auto* files = entry.get("files");
+        if (files == nullptr || !files->is_array()) {
+            continue;
+        }
+        for (const auto& file : files->array_value) {
+            const std::string normalized =
+                normalize_reported_source_path(json_string_or(file.get("filename")), source_root);
+            if (!is_scored_production_path(normalized)) {
+                continue;
+            }
+
+            CoverageFileMetrics file_metrics;
+            file_metrics.path = normalized;
+            const CoverageMetrics summary_metrics = coverage_metrics_from_summary(file.get("summary"));
+            file_metrics.line = summary_metrics.line;
+            file_metrics.functions = summary_metrics.functions;
+            file_metrics.regions = summary_metrics.regions;
+            per_file[normalized] = file_metrics;
+        }
+    }
+
+    report.totals.available = total_line_count > 0.0 || total_function_count > 0.0 || total_region_count > 0.0;
+    report.totals.line = percentage(total_line_covered, total_line_count);
+    report.totals.functions = percentage(total_function_covered, total_function_count);
+    report.totals.regions = percentage(total_region_covered, total_region_count);
+
+    if (include_thresholds) {
+        for (const auto& [path_key, threshold] : kCriticalCoverageThresholds) {
+            if (!per_file.contains(path_key)) {
+                CoverageFileMetrics file_metrics;
+                file_metrics.path = path_key;
+                per_file[path_key] = file_metrics;
+            }
+            auto& file_metrics = per_file[path_key];
+            file_metrics.line_threshold = threshold.line;
+            file_metrics.function_threshold = threshold.function;
+            file_metrics.would_fail_gate =
+                file_metrics.line < threshold.line || file_metrics.functions < threshold.function;
+            if (file_metrics.would_fail_gate) {
+                report.critical_findings.push_back(
+                    path_key + " is below its non-blocking coverage threshold (line " +
+                    format_double(file_metrics.line) + "%, function " + format_double(file_metrics.functions) + "%)."
+                );
+            }
+        }
+    }
+
+    for (const auto& [path_key, file_metrics] : per_file) {
+        report.per_file.push_back(file_metrics);
+        if (file_metrics.line > 0.0) {
+            report.reached_files.push_back(path_key);
+        }
+    }
+    return report;
 }
 
 JUnitMetrics parse_junit(const fs::path& path) {
@@ -395,6 +937,246 @@ int count_osv_findings(const fs::path& path) {
         return 0;
     }
     return count_matches(json, std::regex(R"("id"\s*:\s*")"));
+}
+
+std::string html_escape(std::string_view input) {
+    std::ostringstream escaped;
+    for (const char ch : input) {
+        switch (ch) {
+            case '&':
+                escaped << "&amp;";
+                break;
+            case '<':
+                escaped << "&lt;";
+                break;
+            case '>':
+                escaped << "&gt;";
+                break;
+            case '"':
+                escaped << "&quot;";
+                break;
+            default:
+                escaped << ch;
+                break;
+        }
+    }
+    return escaped.str();
+}
+
+std::optional<double> lane_score_value(const Lane& lane) {
+    return lane.score;
+}
+
+double lane_score_or_zero(const Lane& lane) {
+    return lane.score.value_or(0.0);
+}
+
+std::string lane_grade_text(const Lane& lane) {
+    return lane.grade.value_or({});
+}
+
+std::string json_optional_number(const std::optional<double>& value) {
+    return value ? json_number(*value) : "null";
+}
+
+std::string json_optional_string(const std::optional<std::string>& value) {
+    return value ? quote(*value) : "null";
+}
+
+std::string artifacts_json_map(const std::vector<Artifact>& artifacts) {
+    std::ostringstream output;
+    output << "{";
+    for (std::size_t index = 0; index < artifacts.size(); ++index) {
+        if (index != 0) {
+            output << ",";
+        }
+        output << quote(artifacts[index].label) << ":" << quote(artifacts[index].path);
+    }
+    output << "}";
+    return output.str();
+}
+
+std::string metrics_pretty_json(const std::string& json_value) {
+    const auto trimmed = trim(json_value);
+    if (trimmed.empty()) {
+        return {};
+    }
+    if (trimmed.front() == '"' && trimmed.back() == '"' && trimmed.size() >= 2) {
+        return trimmed.substr(1, trimmed.size() - 2);
+    }
+    return trimmed;
+}
+
+std::string coverage_per_file_json(const CoverageReport& report) {
+    std::ostringstream output;
+    output << "[";
+    for (std::size_t index = 0; index < report.per_file.size(); ++index) {
+        if (index != 0) {
+            output << ",";
+        }
+        const auto& file = report.per_file[index];
+        output << "{"
+               << "\"path\":" << quote(file.path) << ","
+               << "\"line_coverage\":" << json_number(file.line) << ","
+               << "\"function_coverage\":" << json_number(file.functions) << ","
+               << "\"branch_or_region_coverage\":" << json_number(file.regions);
+        if (file.line_threshold || file.function_threshold) {
+            output << ",\"critical_thresholds\":{"
+                   << "\"line\":" << json_number(file.line_threshold.value_or(0.0)) << ","
+                   << "\"function\":" << json_number(file.function_threshold.value_or(0.0)) << "}";
+            output << ",\"would_fail_gate\":" << json_bool(file.would_fail_gate);
+        }
+        output << "}";
+    }
+    output << "]";
+    return output.str();
+}
+
+std::string fuzz_targets_json(const FuzzReport& report) {
+    std::ostringstream output;
+    output << "[";
+    for (std::size_t index = 0; index < report.targets.size(); ++index) {
+        if (index != 0) {
+            output << ",";
+        }
+        const auto& target = report.targets[index];
+        output << "{"
+               << "\"name\":" << quote(target.name) << ","
+               << "\"ingress\":" << quote(target.ingress) << ","
+               << "\"corpus_file_count\":" << json_int(target.corpus_file_count) << ","
+               << "\"generated_case_count\":" << json_int(target.generated_case_count) << ","
+               << "\"executed_case_count\":" << json_int(target.executed_case_count) << ","
+               << "\"corpus_files\":" << json_string_array(target.corpus_files) << "}";
+    }
+    output << "]";
+    return output.str();
+}
+
+FuzzReport parse_fuzz_report(const fs::path& path) {
+    FuzzReport report;
+    const auto parsed = parse_json_document(path);
+    if (!parsed || !parsed->is_object()) {
+        return report;
+    }
+
+    const auto* targets = parsed->get("targets");
+    if (targets == nullptr || !targets->is_array()) {
+        return report;
+    }
+    for (const auto& entry : targets->array_value) {
+        if (!entry.is_object()) {
+            continue;
+        }
+        FuzzTargetInfo target;
+        target.name = json_string_or(entry.get("name"), "adversarial-smoke");
+        target.ingress = json_string_or(entry.get("ingress"), "saferc::ingest_message");
+        target.corpus_file_count = json_int_or(entry.get("corpus_file_count"));
+        target.generated_case_count = json_int_or(entry.get("generated_case_count"));
+        target.executed_case_count = json_int_or(entry.get("executed_case_count"));
+        if (const auto* corpus_files = entry.get("corpus_files"); corpus_files != nullptr && corpus_files->is_array()) {
+            for (const auto& corpus_file : corpus_files->array_value) {
+                target.corpus_files.push_back(json_string_or(&corpus_file));
+            }
+        }
+        report.targets.push_back(target);
+    }
+    report.available = !report.targets.empty();
+    return report;
+}
+
+MutationSummary parse_mutation_summary(const fs::path& path) {
+    MutationSummary summary;
+    const auto parsed = parse_json_document(path);
+    if (!parsed || !parsed->is_object()) {
+        return summary;
+    }
+
+    summary.artifact_present = true;
+    summary.completed = json_bool_or(parsed->get("completed"));
+    summary.summary = json_string_or(parsed->get("summary"), "Mutation testing artifact was present.");
+    summary.score = json_number_value(parsed->get("mutation_score"));
+
+    if (const auto* counts = parsed->get("counts"); counts != nullptr && counts->is_object()) {
+        summary.killed = json_int_or(counts->get("killed"));
+        summary.survived = json_int_or(counts->get("survived"));
+        summary.suspicious = json_int_or(counts->get("suspicious"));
+        summary.timed_out = json_int_or(counts->get("timeout"));
+    } else {
+        summary.killed = json_int_or(parsed->get("killed_mutants"));
+        summary.survived = json_int_or(parsed->get("survived_mutants"));
+        summary.suspicious = json_int_or(parsed->get("suspicious_mutants"));
+        summary.timed_out = json_int_or(parsed->get("timeout_mutants"));
+        if (!summary.score) {
+            summary.score = json_number_value(parsed->get("mutation_score"));
+        }
+    }
+
+    if (const auto* notes = parsed->get("notes"); notes != nullptr && notes->is_array()) {
+        for (const auto& note : notes->array_value) {
+            summary.notes.push_back(json_string_or(&note));
+        }
+    }
+    summary.artifacts.push_back({"mutation summary", "mutation/summary.json"});
+    if (const auto* artifacts = parsed->get("artifacts"); artifacts != nullptr && artifacts->is_object()) {
+        if (artifacts->get("run_stdout") != nullptr) {
+            summary.artifacts.push_back({"mutation run stdout", "mutation/mull-stdout.txt"});
+        }
+        if (artifacts->get("run_stderr") != nullptr) {
+            summary.artifacts.push_back({"mutation run stderr", "mutation/mull-stderr.txt"});
+        }
+        if (artifacts->get("report_dir") != nullptr) {
+            summary.artifacts.push_back({"mutation report directory", "mutation/mull-report"});
+        }
+    }
+    return summary;
+}
+
+DiagnosticsSummary parse_diagnostics_summary(const fs::path& path) {
+    DiagnosticsSummary summary;
+    const auto parsed = parse_json_document(path);
+    if (!parsed || !parsed->is_object()) {
+        return summary;
+    }
+
+    summary.bundle_present = true;
+    summary.valid_json = true;
+    summary.service_name = json_string_or(parsed->get("service_name"));
+    summary.generated_at = json_string_or(parsed->get("generated_at"));
+    if (const auto* findings = parsed->get("findings"); findings != nullptr && findings->is_array()) {
+        summary.findings_present = !findings->array_value.empty();
+    }
+    if (const auto* timings = parsed->get("timings"); timings != nullptr && timings->is_object()) {
+        summary.average_latency_ms = json_number_or(timings->get("average_latency_ms"));
+        summary.p95_latency_ms = json_number_or(timings->get("p95_latency_ms"));
+        summary.hot_path_latency_ms = json_number_or(timings->get("hot_path_latency_ms"));
+        summary.total_duration_ms = json_number_or(timings->get("total_duration_ms"));
+        summary.timings_present = timings->get("average_latency_ms") != nullptr && timings->get("p95_latency_ms") != nullptr &&
+                                  timings->get("hot_path_latency_ms") != nullptr &&
+                                  timings->get("total_duration_ms") != nullptr;
+    }
+    return summary;
+}
+
+bool validate_structured_logs(const fs::path& path, int& valid_line_count, bool& level_and_message_present) {
+    valid_line_count = 0;
+    level_and_message_present = false;
+    std::istringstream lines(read_text(path));
+    bool saw_any = false;
+    for (std::string line; std::getline(lines, line);) {
+        const auto stripped = trim(line);
+        if (stripped.empty()) {
+            continue;
+        }
+        saw_any = true;
+        const auto parsed = parse_json_text(stripped);
+        if (!parsed || !parsed->is_object()) {
+            return false;
+        }
+        ++valid_line_count;
+        level_and_message_present =
+            level_and_message_present || (parsed->get("level") != nullptr && parsed->get("message") != nullptr);
+    }
+    return saw_any && valid_line_count > 0;
 }
 
 std::vector<fs::path> collect_source_files(const fs::path& source_root) {
@@ -664,6 +1446,11 @@ std::string grade_for_score(const double score) {
     return "F";
 }
 
+void assign_lane_score(Lane& lane, const double score) {
+    lane.score = clamp_score(score);
+    lane.grade = grade_for_score(*lane.score);
+}
+
 double budget_score(const double actual, const double budget) {
     if (budget <= 0.0) {
         return 0.0;
@@ -728,15 +1515,15 @@ std::string lane_json(const Lane& lane) {
            << "\"slug\":" << quote(lane.slug) << ","
            << "\"title\":" << quote(lane.title) << ","
            << "\"status\":" << quote(lane.status) << ","
-           << "\"score\":" << format_double(lane.score) << ","
-           << "\"grade\":" << quote(lane.grade) << ","
+           << "\"score\":" << json_optional_number(lane.score) << ","
+           << "\"grade\":" << json_optional_string(lane.grade) << ","
            << "\"formula\":" << quote(lane.formula) << ","
            << "\"summary\":" << quote(lane.summary) << ","
            << "\"would_fail_gate\":" << json_bool(lane.would_fail_gate) << ","
            << "\"metrics\":" << metrics_json(lane.metrics) << ","
            << "\"findings\":" << json_string_array(lane.findings) << ","
            << "\"notes\":" << json_string_array(lane.notes) << ","
-           << "\"artifacts\":" << json_string_array(lane.artifacts) << "}";
+           << "\"artifacts\":" << artifacts_json_map(lane.artifacts) << "}";
     return output.str();
 }
 
@@ -784,15 +1571,17 @@ Lane build_buildability_lane(const CliArgs& args,
     const double toolchain_score = (build_info_available && cxx20_match) ? 100.0 : 0.0;
     const double package_score = package_ok ? 100.0 : 0.0;
 
-    lane.score = clamp_score(0.25 * configure_build_score + 0.25 * smoke_score + 0.20 * metadata_score +
-                             0.15 * toolchain_score + 0.15 * package_score);
-    lane.grade = grade_for_score(lane.score);
+    assign_lane_score(
+        lane,
+        0.25 * configure_build_score + 0.25 * smoke_score + 0.20 * metadata_score + 0.15 * toolchain_score +
+            0.15 * package_score
+    );
     lane.status = (!configure_ok || !build_ok || !smoke_ok)
                       ? "failed"
                       : (!cpack_available || !package_ok) ? "degraded" : "passed";
     lane.summary = "Configure/build succeeded: " + std::string(configure_ok && build_ok ? "yes" : "no") +
                    "; smoke run succeeded: " + (smoke_ok ? std::string("yes") : std::string("no")) + ".";
-    lane.would_fail_gate = lane.status == "failed" || lane.score < kAdvisoryGateScore;
+    lane.would_fail_gate = lane.status == "failed" || lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {
         {"configure_build_score", json_number(configure_build_score)},
         {"smoke_score", json_number(smoke_score)},
@@ -801,14 +1590,14 @@ Lane build_buildability_lane(const CliArgs& args,
         {"packaging_score", json_number(package_score)},
         {"required_repository_files_present", json_int(present_files)},
         {"required_repository_files_total", json_int(static_cast<int>(required_files.size()))}};
-    lane.artifacts = {"raw/cmake-configure-stdout.txt",
-                      "raw/cmake-configure-stderr.txt",
-                      "raw/cmake-build-stdout.txt",
-                      "raw/cmake-build-stderr.txt",
-                      "raw/app-smoke-stdout.txt",
-                      "raw/app-smoke-stderr.txt",
-                      "raw/package-build-stdout.txt",
-                      "raw/package-build-stderr.txt"};
+    lane.artifacts = {{"configure stdout", "raw/cmake-configure-stdout.txt"},
+                      {"configure stderr", "raw/cmake-configure-stderr.txt"},
+                      {"build stdout", "raw/cmake-build-stdout.txt"},
+                      {"build stderr", "raw/cmake-build-stderr.txt"},
+                      {"smoke stdout", "raw/app-smoke-stdout.txt"},
+                      {"smoke stderr", "raw/app-smoke-stderr.txt"},
+                      {"package stdout", "raw/package-build-stdout.txt"},
+                      {"package stderr", "raw/package-build-stderr.txt"}};
 
     if (!cpack_available) {
         lane.notes.push_back("cpack was not available, so packaging smoke could not run.");
@@ -841,20 +1630,20 @@ Lane build_static_lane(const fs::path& raw_dir, const std::map<std::string, std:
     const double secondary_score =
         clang_format_available ? clamp_score(100.0 - static_cast<double>(format_issues * 20)) : 0.0;
 
-    lane.score = clamp_score(0.60 * analyzer_score + 0.40 * secondary_score);
-    lane.grade = grade_for_score(lane.score);
+    assign_lane_score(lane, 0.60 * analyzer_score + 0.40 * secondary_score);
     lane.status = (!clang_tidy_available || !clang_format_available) ? "degraded" : "passed";
     lane.summary = "clang-tidy issues: " + std::to_string(tidy_issues) +
                    "; clang-format violations: " + std::to_string(format_issues) + ".";
-    lane.would_fail_gate = lane.score < kAdvisoryGateScore;
+    lane.would_fail_gate = lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"clang_tidy_issue_score", json_number(analyzer_score)},
                     {"clang_tidy_issue_count", json_int(tidy_issues)},
                     {"clang_format_score", json_number(secondary_score)},
-                    {"clang_format_issue_count", json_int(format_issues)}};
-    lane.artifacts = {"raw/clang-format-stdout.txt",
-                      "raw/clang-format-stderr.txt",
-                      "raw/clang-tidy-stdout.txt",
-                      "raw/clang-tidy-stderr.txt"};
+                    {"clang_format_issue_count", json_int(format_issues)},
+                    {"scored_source_scope", std::string("[\"src/**\"]")}};
+    lane.artifacts = {{"clang-format stdout", "raw/clang-format-stdout.txt"},
+                      {"clang-format stderr", "raw/clang-format-stderr.txt"},
+                      {"clang-tidy stdout", "raw/clang-tidy-stdout.txt"},
+                      {"clang-tidy stderr", "raw/clang-tidy-stderr.txt"}};
 
     if (!clang_format_available) {
         lane.notes.push_back("clang-format was not available.");
@@ -875,18 +1664,20 @@ Lane build_dynamic_lane(const fs::path& raw_dir, const std::map<std::string, std
     lane.formula = "100% test pass rate";
 
     const JUnitMetrics junit = parse_junit(raw_dir / "ctest-junit.xml");
-    lane.score = junit.available ? clamp_score(junit.pass_rate) : 0.0;
-    lane.grade = grade_for_score(lane.score);
+    assign_lane_score(lane, junit.available ? junit.pass_rate : 0.0);
     const bool tests_ok = as_int(metadata, "tests_exit", 1) == 0;
     lane.status = tests_ok ? (junit.available ? "passed" : "degraded") : "failed";
     lane.summary = junit.available ? ("Pass rate: " + format_double(junit.pass_rate) + "% across " +
                                       std::to_string(junit.tests) + " tests.")
                                    : "JUnit evidence was not available.";
-    lane.would_fail_gate = lane.status == "failed" || lane.score < kAdvisoryGateScore;
+    lane.would_fail_gate = lane.status == "failed" || lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"pass_rate", json_number(junit.pass_rate)},
                     {"tests", json_int(junit.tests)},
-                    {"failures", json_int(junit.failures)}};
-    lane.artifacts = {"raw/ctest-stdout.txt", "raw/ctest-stderr.txt", "raw/ctest-junit.xml"};
+                    {"failures", json_int(junit.failures)},
+                    {"scored_source_scope", std::string("[\"src/**\"]")}};
+    lane.artifacts = {{"ctest stdout", "raw/ctest-stdout.txt"},
+                      {"ctest stderr", "raw/ctest-stderr.txt"},
+                      {"junit xml", "raw/ctest-junit.xml"}};
     if (!junit.available) {
         lane.notes.push_back("CTest JUnit output was missing.");
     }
@@ -896,7 +1687,9 @@ Lane build_dynamic_lane(const fs::path& raw_dir, const std::map<std::string, std
     return lane;
 }
 
-Lane build_adversarial_lane(const fs::path& raw_dir, const std::map<std::string, std::string>& metadata) {
+Lane build_adversarial_lane(const fs::path& raw_dir,
+                            const fs::path& source_root,
+                            const std::map<std::string, std::string>& metadata) {
     Lane lane;
     lane.slug = "adversarial-robustness";
     lane.title = "Adversarial Robustness";
@@ -905,61 +1698,86 @@ Lane build_adversarial_lane(const fs::path& raw_dir, const std::map<std::string,
 
     const bool fuzz_ok = as_int(metadata, "fuzz_exit", 1) == 0;
     const JUnitMetrics junit = parse_junit(raw_dir / "fuzz-junit.xml");
-    const CoverageMetrics coverage = parse_coverage(raw_dir / "fuzz-coverage.json");
+    const CoverageReport coverage = parse_coverage_report(raw_dir / "fuzz-coverage.json", source_root, false);
+    const FuzzReport fuzz_report = parse_fuzz_report(raw_dir / "fuzz-targets.json");
     const double pass_rate = junit.available ? junit.pass_rate : (fuzz_ok ? 100.0 : 0.0);
-    lane.score = clamp_score(0.35 * pass_rate + 0.25 * coverage.line + 0.20 * coverage.functions +
-                             0.20 * coverage.regions);
-    lane.grade = grade_for_score(lane.score);
-    lane.status = !fuzz_ok ? "failed" : (!coverage.available ? "degraded" : "passed");
+    assign_lane_score(
+        lane,
+        0.35 * pass_rate + 0.25 * coverage.totals.line + 0.20 * coverage.totals.functions +
+            0.20 * coverage.totals.regions
+    );
+    lane.status = !fuzz_ok
+                      ? "failed"
+                      : (!coverage.totals.available || !fuzz_report.available || !junit.available) ? "degraded"
+                                                                                                     : "passed";
     lane.summary = "Adversarial smoke " + std::string(fuzz_ok ? "completed" : "failed") +
-                   "; fuzz coverage " + (coverage.available ? std::string("was recorded")
-                                                            : std::string("was not recorded")) +
-                   ".";
-    lane.would_fail_gate = lane.status == "failed" || lane.score < kAdvisoryGateScore;
+                   "; reached " + std::to_string(coverage.reached_files.size()) + " production files across " +
+                   std::to_string(fuzz_report.targets.size()) + " target(s).";
+    lane.would_fail_gate = lane.status == "failed" || lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"pass_rate", json_number(pass_rate)},
-                    {"line_coverage", json_number(coverage.line)},
-                    {"function_coverage", json_number(coverage.functions)},
-                    {"branch_or_region_coverage", json_number(coverage.regions)}};
-    lane.artifacts = {"raw/fuzz-stdout.txt",
-                      "raw/fuzz-stderr.txt",
-                      "raw/fuzz-junit.xml",
-                      "raw/fuzz-coverage.json",
-                      "raw/fuzz-coverage.xml",
-                      "raw/crashes"};
-    if (!coverage.available) {
+                    {"line_coverage", json_number(coverage.totals.line)},
+                    {"function_coverage", json_number(coverage.totals.functions)},
+                    {"branch_or_region_coverage", json_number(coverage.totals.regions)},
+                    {"target_count", json_int(static_cast<int>(fuzz_report.targets.size()))},
+                    {"targets", fuzz_targets_json(fuzz_report)},
+                    {"reached_source_files", json_string_array(coverage.reached_files)},
+                    {"reached_source_file_count", json_int(static_cast<int>(coverage.reached_files.size()))},
+                    {"scored_source_scope", std::string("[\"src/**\",\"include/**\"]")}};
+    lane.artifacts = {{"fuzz stdout", "raw/fuzz-stdout.txt"},
+                      {"fuzz stderr", "raw/fuzz-stderr.txt"},
+                      {"fuzz junit xml", "raw/fuzz-junit.xml"},
+                      {"fuzz coverage json", "raw/fuzz-coverage.json"},
+                      {"fuzz coverage xml", "raw/fuzz-coverage.xml"},
+                      {"fuzz targets json", "raw/fuzz-targets.json"},
+                      {"fuzz crashes", "raw/crashes"}};
+    if (!coverage.totals.available) {
         lane.notes.push_back("Fuzz coverage evidence was unavailable. Build with Clang and llvm-cov to populate it.");
+    }
+    if (!fuzz_report.available) {
+        lane.notes.push_back("The adversarial harness did not emit target-level metadata.");
+    }
+    if (!junit.available) {
+        lane.notes.push_back("Fuzz JUnit output was missing, so pass-rate evidence fell back to the process exit code.");
     }
     if (!fuzz_ok) {
         lane.findings.push_back("Adversarial smoke execution failed.");
     }
+    if (coverage.reached_files.empty()) {
+        lane.findings.push_back("No src/ or include/ production files were reached by the adversarial coverage run.");
+    }
     return lane;
 }
 
-Lane build_coverage_lane(const fs::path& raw_dir) {
+Lane build_coverage_lane(const fs::path& raw_dir, const fs::path& source_root) {
     Lane lane;
     lane.slug = "coverage";
     lane.title = "Coverage";
     lane.formula = "50% runtime line coverage + 30% runtime function coverage + 20% runtime branch/region coverage";
 
-    const CoverageMetrics coverage = parse_coverage(raw_dir / "coverage.json");
-    lane.score = clamp_score(0.50 * coverage.line + 0.30 * coverage.functions + 0.20 * coverage.regions);
-    lane.grade = grade_for_score(lane.score);
-    lane.status = coverage.available ? "passed" : "degraded";
-    lane.summary = coverage.available ? ("Runtime coverage: line " + format_double(coverage.line) + "%, function " +
-                                         format_double(coverage.functions) + "%, region/branch " +
-                                         format_double(coverage.regions) + "%.")
-                                     : "Coverage evidence was unavailable.";
-    lane.would_fail_gate = lane.score < kAdvisoryGateScore;
-    lane.metrics = {{"line_coverage", json_number(coverage.line)},
-                    {"function_coverage", json_number(coverage.functions)},
-                    {"branch_or_region_coverage", json_number(coverage.regions)}};
-    lane.artifacts = {"raw/coverage.profraw",
-                      "raw/coverage.profdata",
-                      "raw/coverage.json",
-                      "raw/coverage.xml"};
-    if (!coverage.available) {
+    const CoverageReport coverage = parse_coverage_report(raw_dir / "coverage.json", source_root, true);
+    assign_lane_score(lane, 0.50 * coverage.totals.line + 0.30 * coverage.totals.functions + 0.20 * coverage.totals.regions);
+    lane.status = coverage.totals.available ? "passed" : "degraded";
+    lane.summary = coverage.totals.available
+                       ? ("Runtime coverage: line " + format_double(coverage.totals.line) + "%, function " +
+                          format_double(coverage.totals.functions) + "%, region/branch " +
+                          format_double(coverage.totals.regions) + "%.")
+                       : "Coverage evidence was unavailable.";
+    lane.would_fail_gate = !coverage.critical_findings.empty() || lane_score_or_zero(lane) < kAdvisoryGateScore;
+    lane.metrics = {{"line_coverage", json_number(coverage.totals.line)},
+                    {"function_coverage", json_number(coverage.totals.functions)},
+                    {"branch_or_region_coverage", json_number(coverage.totals.regions)},
+                    {"critical_file_count", json_int(static_cast<int>(kCriticalCoverageThresholds.size()))},
+                    {"critical_files_below_threshold", json_int(static_cast<int>(coverage.critical_findings.size()))},
+                    {"scored_source_scope", std::string("[\"src/**\",\"include/**\"]")},
+                    {"per_file", coverage_per_file_json(coverage)}};
+    lane.artifacts = {{"coverage profraw", "raw/coverage.profraw"},
+                      {"coverage profdata", "raw/coverage.profdata"},
+                      {"coverage json", "raw/coverage.json"},
+                      {"coverage xml", "raw/coverage.xml"}};
+    if (!coverage.totals.available) {
         lane.notes.push_back("Coverage requires a Clang build with llvm-profdata and llvm-cov.");
     }
+    lane.findings = coverage.critical_findings;
     return lane;
 }
 
@@ -970,19 +1788,22 @@ Lane build_complexity_lane(const SourceAnalysis& analysis) {
     lane.formula =
         "50% average worst-function grade + 30% average per-file function grade + 20% files without severe hotspots";
 
-    lane.score = clamp_score(0.50 * analysis.worst_function_grade_average + 0.30 * analysis.per_file_grade_average +
-                             0.20 * analysis.files_without_severe_hotspots_pct);
-    lane.grade = grade_for_score(lane.score);
+    assign_lane_score(
+        lane,
+        0.50 * analysis.worst_function_grade_average + 0.30 * analysis.per_file_grade_average +
+            0.20 * analysis.files_without_severe_hotspots_pct
+    );
     lane.status = analysis.function_count > 0 ? "passed" : "degraded";
     lane.summary = "Tracked " + std::to_string(analysis.function_count) +
                    " production functions for hotspot scoring.";
-    lane.would_fail_gate = lane.score < kAdvisoryGateScore;
+    lane.would_fail_gate = lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"average_worst_function_grade", json_number(analysis.worst_function_grade_average)},
                     {"average_per_file_function_grade", json_number(analysis.per_file_grade_average)},
                     {"files_without_severe_hotspots_pct", json_number(analysis.files_without_severe_hotspots_pct)},
                     {"function_count", json_int(analysis.function_count)},
-                    {"hotspots", hotspots_json(analysis.hotspots)}};
-    lane.artifacts = {"quality-report.json"};
+                    {"hotspots", hotspots_json(analysis.hotspots)},
+                    {"scored_source_scope", std::string("[\"src/**\",\"include/**\"]")}};
+    lane.artifacts = {{"quality report", "quality-report.json"}};
     for (const auto& hotspot : analysis.hotspots) {
         if (hotspot.severe) {
             lane.findings.push_back("Hotspot: " + hotspot.file + ":" + std::to_string(hotspot.start_line) +
@@ -1005,22 +1826,22 @@ Lane build_clean_code_lane(const SourceAnalysis& analysis, const Lane& static_la
                                                           analysis.oversized_headers * 12 +
                                                           analysis.runtime_test_mixing_count * 20);
     const double structural_score = clamp_score(100.0 - structural_penalty);
-    lane.score = clamp_score(0.80 * structural_score + 0.20 * static_lane.score);
-    lane.grade = grade_for_score(lane.score);
+    assign_lane_score(lane, 0.80 * structural_score + 0.20 * lane_score_or_zero(static_lane));
     lane.status = "passed";
     lane.summary = "Scored source scope stayed within src/ and include/ production files.";
-    lane.would_fail_gate = lane.score < kAdvisoryGateScore;
+    lane.would_fail_gate = lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"structural_cleanliness", json_number(structural_score)},
-                    {"static_issue_score", json_number(static_lane.score)},
+                    {"static_issue_score", json_number(lane_score_or_zero(static_lane))},
                     {"file_inventory", std::string("{\"runtime_files\":") + json_int(analysis.runtime_files) +
                                            ",\"public_headers\":" + json_int(analysis.public_headers) +
                                            ",\"scored_files\":" + json_int(analysis.scored_files) + "}"},
                     {"line_count", json_int(analysis.line_count)},
                     {"meaningful_line_count", json_int(analysis.meaningful_line_count)},
                     {"oversized_runtime_file_count", json_int(analysis.oversized_runtime_files)},
+                    {"oversized_public_header_count", json_int(analysis.oversized_headers)},
                     {"runtime_test_mixing_count", json_int(analysis.runtime_test_mixing_count)},
                     {"scored_source_scope", std::string("[\"src/**\",\"include/**\"]")}};
-    lane.artifacts = {"quality-report.json"};
+    lane.artifacts = {{"quality report", "quality-report.json"}};
     if (analysis.oversized_runtime_files > 0) {
         lane.findings.push_back("Oversized runtime translation units detected.");
     }
@@ -1047,21 +1868,21 @@ Lane build_security_lane(const fs::path& raw_dir, const std::map<std::string, st
     const double code_score =
         security_tidy_available ? clamp_score(100.0 - static_cast<double>(security_findings * 5)) : 0.0;
 
-    lane.score = clamp_score(0.60 * dependency_score + 0.40 * code_score);
-    lane.grade = grade_for_score(lane.score);
+    assign_lane_score(lane, 0.60 * dependency_score + 0.40 * code_score);
     lane.status = (!osv_available || !security_tidy_available) ? "degraded" : "passed";
     lane.summary = "OSV findings: " + std::to_string(osv_findings) +
                    "; clang-tidy security findings: " + std::to_string(security_findings) + ".";
-    lane.would_fail_gate = lane.score < kAdvisoryGateScore;
+    lane.would_fail_gate = lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"dependency_advisory_score", json_number(dependency_score)},
                     {"dependency_finding_count", json_int(osv_findings)},
                     {"code_security_score", json_number(code_score)},
-                    {"code_security_finding_count", json_int(security_findings)}};
-    lane.artifacts = {"raw/osv-scanner.json",
-                      "raw/osv-scanner-stdout.txt",
-                      "raw/osv-scanner-stderr.txt",
-                      "raw/clang-tidy-security-stdout.txt",
-                      "raw/clang-tidy-security-stderr.txt"};
+                    {"code_security_finding_count", json_int(security_findings)},
+                    {"scored_source_scope", std::string("[\"src/**\"]")}};
+    lane.artifacts = {{"osv json", "raw/osv-scanner.json"},
+                      {"osv stdout", "raw/osv-scanner-stdout.txt"},
+                      {"osv stderr", "raw/osv-scanner-stderr.txt"},
+                      {"clang-tidy security stdout", "raw/clang-tidy-security-stdout.txt"},
+                      {"clang-tidy security stderr", "raw/clang-tidy-security-stderr.txt"}};
     if (!osv_available) {
         lane.notes.push_back("OSV-Scanner was not available.");
     }
@@ -1095,15 +1916,16 @@ Lane build_documentation_lane(const CliArgs& args, const std::map<std::string, s
     const double required_doc_score = 100.0 * static_cast<double>(present) / static_cast<double>(required_docs.size());
     const double api_doc_score = (doxygen_available && api_docs_present) ? 100.0 : 0.0;
 
-    lane.score = clamp_score(0.85 * required_doc_score + 0.15 * api_doc_score);
-    lane.grade = grade_for_score(lane.score);
+    assign_lane_score(lane, 0.85 * required_doc_score + 0.15 * api_doc_score);
     lane.status = (!doxygen_available || !api_docs_present) ? "degraded" : "passed";
     lane.summary = "Required docs present: " + std::to_string(present) + "/" +
                    std::to_string(required_docs.size()) + ".";
-    lane.would_fail_gate = lane.score < kAdvisoryGateScore;
+    lane.would_fail_gate = lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"required_doc_publication_coverage", json_number(required_doc_score)},
                     {"api_documentation_coverage", json_number(api_doc_score)}};
-    lane.artifacts = {"raw/doxygen-stdout.txt", "raw/doxygen-stderr.txt", "raw/doxygen/html/index.html"};
+    lane.artifacts = {{"doxygen stdout", "raw/doxygen-stdout.txt"},
+                      {"doxygen stderr", "raw/doxygen-stderr.txt"},
+                      {"doxygen html index", "raw/doxygen/html/index.html"}};
     if (!doxygen_available) {
         lane.notes.push_back("Doxygen was not available.");
     } else if (!api_docs_present) {
@@ -1119,37 +1941,62 @@ Lane build_diagnosability_lane(const CliArgs& args) {
     lane.formula =
         "30% diagnostics bundle + 25% structured logs + 20% machine-readable report + 15% subsystem timings + 10% stable paths";
 
-    const auto diagnostics_text = read_text(args.report_root / "runtime/diagnostics.json");
-    const auto log_text = read_text(args.report_root / "runtime/application.log");
-    const bool diagnostics_bundle = !diagnostics_text.empty();
-    const bool structured_logs = !log_text.empty() && count_json_log_lines(log_text) > 0;
-    const bool subsystem_timings = diagnostics_text.find("\"timings\"") != std::string::npos;
+    const DiagnosticsSummary diagnostics = parse_diagnostics_summary(args.report_root / "runtime/diagnostics.json");
+    int structured_log_lines = 0;
+    bool level_and_message_present = false;
+    const bool structured_logs =
+        validate_structured_logs(args.report_root / "runtime/application.log", structured_log_lines, level_and_message_present);
+    const bool diagnostics_bundle =
+        diagnostics.bundle_present && diagnostics.valid_json && !diagnostics.service_name.empty() &&
+        !diagnostics.generated_at.empty();
+    const bool subsystem_timings = diagnostics.timings_present;
     const bool stable_paths = fs::exists(args.report_root / "raw") && fs::exists(args.report_root / "runtime");
+    const fs::path telemetry_plot = args.report_root / "runtime/telemetry.png";
+    const bool telemetry_generated =
+        diagnostics_bundle && subsystem_timings ? write_telemetry_png(telemetry_plot, diagnostics) : false;
 
     const double diagnostics_score = diagnostics_bundle ? 100.0 : 0.0;
-    const double logs_score = structured_logs ? 100.0 : 0.0;
+    const double logs_score = structured_logs && level_and_message_present ? 100.0 : 0.0;
     const double machine_score = 100.0;
     const double timings_score = subsystem_timings ? 100.0 : 0.0;
     const double paths_score = stable_paths ? 100.0 : 0.0;
 
-    lane.score = clamp_score(0.30 * diagnostics_score + 0.25 * logs_score + 0.20 * machine_score +
-                             0.15 * timings_score + 0.10 * paths_score);
-    lane.grade = grade_for_score(lane.score);
-    lane.status = diagnostics_bundle && structured_logs ? "passed" : "failed";
+    assign_lane_score(lane,
+                      0.30 * diagnostics_score + 0.25 * logs_score + 0.20 * machine_score +
+                          0.15 * timings_score + 0.10 * paths_score);
+    lane.status = diagnostics_bundle && structured_logs && level_and_message_present
+                      ? (subsystem_timings ? "passed" : "degraded")
+                      : "failed";
     lane.summary = "Diagnostics bundle " + std::string(diagnostics_bundle ? "present" : "missing") +
-                   "; structured log " + std::string(structured_logs ? "present" : "missing") + ".";
-    lane.would_fail_gate = lane.status == "failed" || lane.score < kAdvisoryGateScore;
+                   "; structured log " +
+                   std::string((structured_logs && level_and_message_present) ? "valid" : "missing") + ".";
+    lane.would_fail_gate = lane.status == "failed" || lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"diagnostics_bundle", json_number(diagnostics_score)},
+                    {"diagnostics_bundle_valid", json_bool(diagnostics.valid_json)},
                     {"structured_logs", json_number(logs_score)},
+                    {"structured_log_line_count", json_int(structured_log_lines)},
+                    {"structured_logs_have_level_and_message", json_bool(level_and_message_present)},
                     {"machine_readable_report", json_number(machine_score)},
                     {"subsystem_timings", json_number(timings_score)},
-                    {"stable_paths", json_number(paths_score)}};
-    lane.artifacts = {"runtime/diagnostics.json", "runtime/application.log"};
+                    {"stable_paths", json_number(paths_score)},
+                    {"service_name", quote(diagnostics.service_name)},
+                    {"findings_present", json_bool(diagnostics.findings_present)},
+                    {"scored_source_scope", std::string("[\"src/**\"]")}};
+    lane.artifacts = {{"diagnostics bundle", "runtime/diagnostics.json"},
+                      {"application log", "runtime/application.log"}};
+    if (telemetry_generated) {
+        lane.artifacts.push_back({"telemetry plot", "runtime/telemetry.png"});
+    }
     if (!diagnostics_bundle) {
         lane.findings.push_back("Smoke run did not emit a diagnostics bundle.");
     }
     if (!structured_logs) {
         lane.findings.push_back("Smoke run did not emit structured JSON logs.");
+    } else if (!level_and_message_present) {
+        lane.findings.push_back("Structured logs were present but did not expose level/message fields.");
+    }
+    if (!subsystem_timings) {
+        lane.findings.push_back("Diagnostics bundle did not include the expected subsystem timing fields.");
     }
     return lane;
 }
@@ -1177,14 +2024,12 @@ Lane build_performance_lane(const CliArgs& args) {
                                     ? budget_score(benchmark.peak_memory_bytes, budgets.peak_memory_bytes_budget)
                                     : 0.0;
 
-    lane.score =
-        clamp_score(0.30 * average_score + 0.25 * p95_score + 0.20 * hot_path_score + 0.25 * memory_score);
-    lane.grade = grade_for_score(lane.score);
+    assign_lane_score(lane, 0.30 * average_score + 0.25 * p95_score + 0.20 * hot_path_score + 0.25 * memory_score);
     lane.status = (benchmark.available && budgets.available) ? "passed" : "degraded";
     lane.summary = benchmark.available ? ("average=" + format_double(benchmark.average_latency_ms) +
                                           "ms, p95=" + format_double(benchmark.p95_latency_ms) + "ms.")
                                        : "Performance benchmark evidence was unavailable.";
-    lane.would_fail_gate = lane.score < kAdvisoryGateScore;
+    lane.would_fail_gate = lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"average_latency_budget_score", json_number(average_score)},
                     {"p95_latency_budget_score", json_number(p95_score)},
                     {"hot_path_latency_budget_score", json_number(hot_path_score)},
@@ -1193,13 +2038,73 @@ Lane build_performance_lane(const CliArgs& args) {
                     {"p95_latency_ms", json_number(benchmark.p95_latency_ms)},
                     {"hot_path_name", quote(benchmark.hot_path_name)},
                     {"hot_path_latency_ms", json_number(benchmark.hot_path_latency_ms)},
-                    {"peak_memory_bytes", json_number(benchmark.peak_memory_bytes)}};
-    lane.artifacts = {"raw/performance-benchmark.json"};
+                    {"peak_memory_bytes", json_number(benchmark.peak_memory_bytes)},
+                    {"budget_reference_file", quote("config/performance-budgets.json")},
+                    {"scored_source_scope", std::string("[\"src/**\"]")}};
+    lane.artifacts = {{"performance benchmark", "raw/performance-benchmark.json"}};
     if (!benchmark.available) {
         lane.notes.push_back("Benchmark JSON was not produced.");
     }
     if (!budgets.available) {
         lane.notes.push_back("Performance budgets were not readable.");
+    }
+    return lane;
+}
+
+Lane build_mutation_lane(const CliArgs& args) {
+    Lane lane;
+    lane.slug = "mutation-testing";
+    lane.title = "Mutation Testing";
+    lane.formula = "Deep check: killed mutants / total classified mutants when a mutation run artifact exists";
+
+    const MutationSummary summary = parse_mutation_summary(args.report_root.parent_path() / "mutation/summary.json");
+    if (!summary.artifact_present) {
+        lane.status = "degraded";
+        lane.summary = "No mutation-testing artifact is present yet.";
+        lane.would_fail_gate = false;
+        lane.metrics = {{"artifact_present", json_bool(false)},
+                        {"supported_platforms", std::string("[\"linux\",\"wsl\"]")},
+                        {"scored_source_scope", std::string("[\"src/**\"]")}};
+        lane.notes = {"Run scripts/mutation.sh on Linux or WSL to populate this lane.",
+                      "Mutation testing remains a deep check and does not block commits in this base template."};
+        return lane;
+    }
+
+    const int total = summary.killed + summary.survived + summary.suspicious + summary.timed_out;
+    lane.score = summary.score ? std::optional<double>(clamp_score(*summary.score))
+                               : (total > 0 ? std::optional<double>(clamp_score(percentage(summary.killed, total)))
+                                            : std::nullopt);
+    if (lane.score) {
+        lane.grade = grade_for_score(*lane.score);
+    }
+    lane.status = summary.completed ? "passed" : "degraded";
+    lane.summary = summary.summary.empty()
+                       ? ("Killed: " + std::to_string(summary.killed) + " | survived: " +
+                          std::to_string(summary.survived) + " | suspicious: " +
+                          std::to_string(summary.suspicious) + " | timeouts: " +
+                          std::to_string(summary.timed_out))
+                       : summary.summary;
+    lane.would_fail_gate = summary.survived > 0;
+    lane.metrics = {{"artifact_present", json_bool(true)},
+                    {"completed", json_bool(summary.completed)},
+                    {"killed_mutants", json_int(summary.killed)},
+                    {"survived_mutants", json_int(summary.survived)},
+                    {"suspicious_mutants", json_int(summary.suspicious)},
+                    {"timeout_mutants", json_int(summary.timed_out)},
+                    {"total_classified_mutants", json_int(total)},
+                    {"scored_source_scope", std::string("[\"src/**\"]")}};
+    lane.artifacts = summary.artifacts;
+    lane.notes = summary.notes;
+    if (summary.survived > 0) {
+        lane.findings.push_back(std::to_string(summary.survived) +
+                                " mutants survived, which means some tests are not semantically specific enough.");
+    }
+    if (summary.suspicious > 0) {
+        lane.findings.push_back(std::to_string(summary.suspicious) +
+                                " mutants produced suspicious outcomes and should be reviewed.");
+    }
+    if (summary.timed_out > 0) {
+        lane.findings.push_back(std::to_string(summary.timed_out) + " mutants timed out during execution.");
     }
     return lane;
 }
@@ -1272,53 +2177,153 @@ std::string known_gaps_json(const std::vector<Lane>& lanes) {
 
 std::string artifacts_json() {
     return "{\"json\":\"quality-report.json\",\"html\":\"index.html\",\"png\":\"score-summary.png\","
-           "\"raw_dir\":\"raw\",\"runtime_dir\":\"runtime\"}";
+           "\"score_chart\":\"score-summary.png\",\"raw_dir\":\"raw\",\"runtime_dir\":\"runtime\"}";
+}
+
+std::string quality_vector_json(const std::vector<Lane>& lanes) {
+    std::map<std::string, std::optional<double>> scores;
+    for (const auto& lane : lanes) {
+        scores[lane.slug] = lane.score;
+    }
+    std::ostringstream output;
+    output << "{"
+           << "\"buildability\":" << json_optional_number(scores["buildability"]) << ","
+           << "\"static_correctness\":" << json_optional_number(scores["static-correctness"]) << ","
+           << "\"dynamic_correctness\":" << json_optional_number(scores["dynamic-correctness"]) << ","
+           << "\"adversarial_robustness\":" << json_optional_number(scores["adversarial-robustness"]) << ","
+           << "\"performance\":" << json_optional_number(scores["performance"]) << ","
+           << "\"resource_efficiency\":" << json_optional_number(scores["performance"]) << ","
+           << "\"maintainability\":" << json_optional_number(scores["complexity"]) << ","
+           << "\"security_and_supply_chain\":" << json_optional_number(scores["security"]) << ","
+           << "\"documentation_and_explainability\":" << json_optional_number(scores["documentation"]) << ","
+           << "\"operational_diagnosability\":" << json_optional_number(scores["diagnosability"]) << "}";
+    return output.str();
+}
+
+std::string lane_metric_table_html(const std::vector<Metric>& metrics) {
+    if (metrics.empty()) {
+        return "<p>None.</p>";
+    }
+    std::ostringstream html;
+    html << "<table class=\"metrics\">";
+    for (const auto& metric : metrics) {
+        const auto rendered = metrics_pretty_json(metric.json_value);
+        const auto trimmed = trim(metric.json_value);
+        html << "<tr><th>" << html_escape(metric.name) << "</th><td>";
+        if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
+            html << "<pre>" << html_escape(rendered) << "</pre>";
+        } else {
+            html << html_escape(rendered);
+        }
+        html << "</td></tr>";
+    }
+    html << "</table>";
+    return html.str();
+}
+
+std::string lane_artifacts_html(const std::vector<Artifact>& artifacts) {
+    if (artifacts.empty()) {
+        return "<p>None.</p>";
+    }
+    std::ostringstream html;
+    html << "<ul>";
+    for (const auto& artifact : artifacts) {
+        html << "<li><a href=\"" << html_escape(artifact.path) << "\">" << html_escape(artifact.label) << "</a></li>";
+    }
+    html << "</ul>";
+    return html.str();
+}
+
+std::string string_list_html(const std::vector<std::string>& items) {
+    if (items.empty()) {
+        return "<p>None.</p>";
+    }
+    std::ostringstream html;
+    html << "<ul>";
+    for (const auto& item : items) {
+        html << "<li>" << html_escape(item) << "</li>";
+    }
+    html << "</ul>";
+    return html.str();
+}
+
+std::string footer_items_html(const std::string& json_text, const std::string& detail_key) {
+    const auto parsed = parse_json_text(json_text);
+    if (!parsed || !parsed->is_array() || parsed->array_value.empty()) {
+        return "<p>None.</p>";
+    }
+    std::ostringstream html;
+    html << "<ul>";
+    for (const auto& item : parsed->array_value) {
+        const std::string title = json_string_or(item.get("title"));
+        const std::string status = json_string_or(item.get("status"));
+        const std::string detail = json_string_or(item.get(detail_key));
+        html << "<li><strong>" << html_escape(title) << "</strong>";
+        if (!status.empty()) {
+            html << " <code>" << html_escape(status) << "</code>";
+        }
+        if (!detail.empty()) {
+            html << ": " << html_escape(detail);
+        }
+        html << "</li>";
+    }
+    html << "</ul>";
+    return html.str();
+}
+
+std::string score_text(const Lane& lane) {
+    return lane.score ? format_double(*lane.score) + "/100" : "Informational";
+}
+
+std::string grade_text(const Lane& lane) {
+    return lane.grade.value_or({});
 }
 
 std::string html_for_report(const std::string& overall_score,
                             const std::string& overall_grade,
+                            const std::string& overall_summary,
+                            const bool overall_would_fail,
                             const std::vector<Lane>& lanes,
-                            const std::string& history_label) {
+                            const std::string& history_label,
+                            const fs::path& source_root) {
     std::ostringstream html;
     html << "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
          << "<title>SaferCpp Quality Report</title>"
          << "<style>"
-         << "body{font-family:Segoe UI,Arial,sans-serif;background:#f4f1ea;color:#182028;margin:0;padding:2rem;}"
-         << ".hero{background:linear-gradient(135deg,#f7d8a8,#d2e7de);padding:1.5rem;border-radius:18px;}"
-         << ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1rem;margin-top:1.5rem;}"
-         << ".card{background:#fff;border-radius:16px;padding:1rem;box-shadow:0 8px 20px rgba(0,0,0,.08);}"
-         << ".status{font-weight:700;text-transform:uppercase;font-size:.8rem;letter-spacing:.06em;}"
+         << "body{font-family:Georgia,\"Times New Roman\",serif;background:radial-gradient(circle at top left,rgba(16,94,115,.12),transparent 32%),linear-gradient(180deg,#f7f4ed 0%,#efe7da 100%);color:#182028;margin:0;padding:2rem;}"
+         << ".hero,.card,.footer{background:rgba(255,255,255,.9);border:1px solid #d7d0c4;border-radius:18px;box-shadow:0 10px 28px rgba(16,33,43,.06);}"
+         << ".hero{padding:1.5rem;}.grid,.footers{display:grid;gap:1rem;margin-top:1.5rem;}.grid{grid-template-columns:repeat(auto-fit,minmax(320px,1fr));}.footers{grid-template-columns:repeat(auto-fit,minmax(280px,1fr));}"
+         << ".card,.footer{padding:1rem 1.1rem;}.lane-header{display:flex;justify-content:space-between;gap:.75rem;align-items:center;}"
+         << ".status{font-weight:700;text-transform:uppercase;font-size:.78rem;letter-spacing:.06em;border-radius:999px;padding:.25rem .6rem;background:#eef2f4;}"
          << ".passed{color:#1f6f43;}.degraded{color:#8a6100;}.failed{color:#a83f39;}"
-         << "code{background:#eef2f4;padding:.1rem .3rem;border-radius:6px;}"
-         << "ul{padding-left:1.2rem;}li{margin:.25rem 0;}"
+         << "code{background:#eef2f4;padding:.1rem .3rem;border-radius:6px;}ul{padding-left:1.2rem;}li{margin:.25rem 0;}table.metrics{border-collapse:collapse;width:100%;}table.metrics th,table.metrics td{border-top:1px solid #d7d0c4;padding:.45rem .35rem;text-align:left;vertical-align:top;}table.metrics th{width:38%;}pre{white-space:pre-wrap;word-break:break-word;margin:0;}"
          << "</style></head><body>";
     html << "<section class=\"hero\"><h1>SaferCpp Quality Report</h1>"
          << "<p>Overall advisory score: <strong>" << overall_score << "</strong> (<strong>" << overall_grade
-         << "</strong>)</p>"
-         << "<p>History label: <code>" << json_escape(history_label) << "</code></p></section>";
+         << "</strong>)</p><p>" << html_escape(overall_summary) << "</p><p><strong>Would fail a gate:</strong> "
+         << (overall_would_fail ? "yes" : "no") << "</p><p>History label: <code>" << html_escape(history_label)
+         << "</code></p><p><a href=\"score-summary.png\">Score Chart</a></p></section>";
     html << "<section class=\"grid\">";
     for (const auto& lane : lanes) {
-        html << "<article class=\"card\"><div class=\"status " << lane.status << "\">" << lane.status
-             << "</div><h2>" << lane.title << "</h2><p><strong>Score:</strong> " << format_double(lane.score)
-             << " (" << lane.grade << ")</p><p>" << lane.summary << "</p><p><strong>Formula:</strong> "
-             << lane.formula << "</p>";
-        if (!lane.findings.empty()) {
-            html << "<p><strong>Findings</strong></p><ul>";
-            for (const auto& finding : lane.findings) {
-                html << "<li>" << json_escape(finding) << "</li>";
-            }
-            html << "</ul>";
+        html << "<article class=\"card\"><div class=\"lane-header\"><h2>" << html_escape(lane.title)
+             << "</h2><span class=\"status " << lane.status << "\">" << html_escape(lane.status)
+             << "</span></div><p><strong>Score:</strong> " << html_escape(score_text(lane));
+        if (!grade_text(lane).empty()) {
+            html << " " << html_escape(grade_text(lane));
         }
-        if (!lane.notes.empty()) {
-            html << "<p><strong>Notes</strong></p><ul>";
-            for (const auto& note : lane.notes) {
-                html << "<li>" << json_escape(note) << "</li>";
-            }
-            html << "</ul>";
-        }
+        html << "</p><p><strong>Formula:</strong> " << html_escape(lane.formula)
+             << "</p><p>" << html_escape(lane.summary) << "</p><p><strong>Would fail a gate:</strong> "
+             << (lane.would_fail_gate ? "yes" : "no") << "</p><h3>Metrics</h3>"
+             << lane_metric_table_html(lane.metrics) << "<h3>Findings</h3>" << string_list_html(lane.findings)
+             << "<h3>Notes</h3>" << string_list_html(lane.notes) << "<h3>Artifacts</h3>"
+             << lane_artifacts_html(lane.artifacts);
         html << "</article>";
     }
-    html << "</section></body></html>";
+    html << "</section><section class=\"footers\"><article class=\"footer\"><h2>Known Gaps</h2>"
+         << footer_items_html(known_gaps_json(lanes), "detail")
+         << "</article><article class=\"footer\"><h2>Planned Deep Checks</h2>"
+         << footer_items_html(planned_deep_checks_json(source_root), "notes")
+         << "</article></section></body></html>";
     return html.str();
 }
 
@@ -1419,6 +2424,68 @@ void fill_rect(std::vector<std::uint8_t>& pixels,
     }
 }
 
+bool write_telemetry_png(const fs::path& path, const DiagnosticsSummary& summary) {
+    if (!summary.timings_present) {
+        return false;
+    }
+
+    constexpr int width = 640;
+    constexpr int height = 240;
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width * height * 4), 255U);
+    fill_rect(pixels, width, height, 0, 0, width, height, {248, 244, 237, 255});
+    fill_rect(pixels, width, height, 36, 24, 568, 180, {255, 255, 255, 255});
+    fill_rect(pixels, width, height, 36, 204, 568, 2, {186, 192, 198, 255});
+
+    const std::array<double, 4> values{summary.average_latency_ms,
+                                       summary.p95_latency_ms,
+                                       summary.hot_path_latency_ms,
+                                       summary.total_duration_ms};
+    const std::array<Color, 4> colors{{{47, 125, 50, 255},
+                                       {165, 102, 0, 255},
+                                       {16, 94, 115, 255},
+                                       {157, 28, 28, 255}}};
+    const double ceiling = std::max(1.0, *std::max_element(values.begin(), values.end()));
+    for (std::size_t index = 0; index < values.size(); ++index) {
+        const int bar_x = 72 + static_cast<int>(index) * 132;
+        const int bar_height = static_cast<int>((values[index] / ceiling) * 156.0);
+        fill_rect(pixels, width, height, bar_x, 204 - bar_height, 64, bar_height, colors[index]);
+        fill_rect(pixels, width, height, bar_x, 212, 64, 8, {214, 218, 223, 255});
+    }
+
+    std::vector<std::uint8_t> scanlines;
+    scanlines.reserve(static_cast<std::size_t>((width * 4 + 1) * height));
+    for (int row = 0; row < height; ++row) {
+        scanlines.push_back(0U);
+        const auto offset = static_cast<std::size_t>(row * width * 4);
+        scanlines.insert(scanlines.end(),
+                         pixels.begin() + static_cast<std::ptrdiff_t>(offset),
+                         pixels.begin() + static_cast<std::ptrdiff_t>(offset + width * 4));
+    }
+
+    const auto compressed = deflate_uncompressed(scanlines);
+    std::vector<std::uint8_t> png{137U, 80U, 78U, 71U, 13U, 10U, 26U, 10U};
+    std::vector<std::uint8_t> ihdr;
+    append_u32(ihdr, width);
+    append_u32(ihdr, static_cast<std::uint32_t>(height));
+    ihdr.push_back(8U);
+    ihdr.push_back(6U);
+    ihdr.push_back(0U);
+    ihdr.push_back(0U);
+    ihdr.push_back(0U);
+    append_chunk(png, "IHDR", ihdr);
+    append_chunk(png, "IDAT", compressed);
+    append_chunk(png, "IEND", {});
+
+    std::error_code error;
+    fs::create_directories(path.parent_path(), error);
+    std::ofstream output(path, std::ios::binary);
+    if (!output) {
+        return false;
+    }
+    output.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    return static_cast<bool>(output);
+}
+
 Color score_color(const Lane& lane) {
     if (lane.status == "failed") {
         return {187, 72, 62, 255};
@@ -1426,18 +2493,25 @@ Color score_color(const Lane& lane) {
     if (lane.status == "degraded") {
         return {210, 154, 54, 255};
     }
-    if (lane.score >= 85.0) {
+    const double score = lane_score_or_zero(lane);
+    if (score >= 85.0) {
         return {52, 132, 82, 255};
     }
-    if (lane.score >= 70.0) {
+    if (score >= 70.0) {
         return {92, 146, 64, 255};
     }
     return {182, 118, 44, 255};
 }
 
 bool write_png_summary(const fs::path& path, const std::vector<Lane>& lanes, const double overall_score) {
+    std::vector<const Lane*> scored_lanes;
+    for (const auto& lane : lanes) {
+        if (lane.score) {
+            scored_lanes.push_back(&lane);
+        }
+    }
     constexpr int width = 960;
-    const int height = 80 + static_cast<int>(lanes.size()) * 46;
+    const int height = 80 + static_cast<int>(scored_lanes.size()) * 46;
     std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width * height * 4), 255U);
 
     fill_rect(pixels, width, height, 0, 0, width, height, {244, 241, 234, 255});
@@ -1445,7 +2519,7 @@ bool write_png_summary(const fs::path& path, const std::vector<Lane>& lanes, con
     fill_rect(pixels, width, height, 32, 24, static_cast<int>(overall_score / 100.0 * 896.0), 24,
               {28, 101, 158, 255});
 
-    for (std::size_t index = 0; index < lanes.size(); ++index) {
+    for (std::size_t index = 0; index < scored_lanes.size(); ++index) {
         const int y = 64 + static_cast<int>(index) * 46;
         fill_rect(pixels, width, height, 48, y, 864, 18, {223, 227, 231, 255});
         fill_rect(pixels,
@@ -1453,10 +2527,10 @@ bool write_png_summary(const fs::path& path, const std::vector<Lane>& lanes, con
                   height,
                   48,
                   y,
-                  static_cast<int>(lanes[index].score / 100.0 * 864.0),
+                  static_cast<int>(lane_score_or_zero(*scored_lanes[index]) / 100.0 * 864.0),
                   18,
-                  score_color(lanes[index]));
-        if (lanes[index].would_fail_gate) {
+                  score_color(*scored_lanes[index]));
+        if (scored_lanes[index]->would_fail_gate) {
             fill_rect(pixels, width, height, 24, y, 12, 18, {168, 63, 57, 255});
         } else {
             fill_rect(pixels, width, height, 24, y, 12, 18, {63, 128, 77, 255});
@@ -1513,12 +2587,13 @@ int main(int argc, char** argv) {
     Lane buildability = build_buildability_lane(args, metadata, build_info);
     Lane static_correctness = build_static_lane(raw_dir, metadata);
     Lane dynamic_correctness = build_dynamic_lane(raw_dir, metadata);
-    Lane adversarial = build_adversarial_lane(raw_dir, metadata);
-    Lane coverage = build_coverage_lane(raw_dir);
+    Lane adversarial = build_adversarial_lane(raw_dir, args.source_root, metadata);
+    Lane coverage = build_coverage_lane(raw_dir, args.source_root);
     Lane complexity = build_complexity_lane(source_analysis);
     Lane clean_code = build_clean_code_lane(source_analysis, static_correctness);
     Lane performance = build_performance_lane(args);
     Lane security = build_security_lane(raw_dir, metadata);
+    Lane mutation = build_mutation_lane(args);
     Lane documentation = build_documentation_lane(args, metadata);
     Lane diagnosability = build_diagnosability_lane(args);
 
@@ -1544,6 +2619,7 @@ int main(int argc, char** argv) {
                             clean_code,
                             performance,
                             security,
+                            mutation,
                             documentation,
                             diagnosability};
 
@@ -1551,7 +2627,7 @@ int main(int argc, char** argv) {
     int failed_count = 0;
     double overall_score = 0.0;
     for (const auto& [weight, lane] : weighted) {
-        overall_score += weight * lane->score;
+        overall_score += weight * lane_score_or_zero(*lane);
         degraded_count += lane->status == "degraded" ? 1 : 0;
         failed_count += lane->status == "failed" ? 1 : 0;
     }
@@ -1559,14 +2635,17 @@ int main(int argc, char** argv) {
     const std::string overall_grade = grade_for_score(overall_score);
     const std::string overall_status = failed_count > 0 ? "failed" : degraded_count > 0 ? "degraded" : "passed";
     const bool overall_would_fail = overall_status == "failed" || overall_score < kAdvisoryGateScore;
+    const std::string overall_summary = "Advisory quality score with " + std::to_string(degraded_count) +
+                                        " degraded routine lanes and " + std::to_string(failed_count) +
+                                        " failed routine lanes.";
 
-    const CoverageMetrics runtime_coverage = parse_coverage(raw_dir / "coverage.json");
-    if (runtime_coverage.available) {
-        write_text(raw_dir / "coverage.xml", coverage_xml(runtime_coverage));
+    const CoverageReport runtime_coverage = parse_coverage_report(raw_dir / "coverage.json", args.source_root, true);
+    if (runtime_coverage.totals.available) {
+        write_text(raw_dir / "coverage.xml", coverage_xml(runtime_coverage.totals));
     }
-    const CoverageMetrics fuzz_coverage = parse_coverage(raw_dir / "fuzz-coverage.json");
-    if (fuzz_coverage.available) {
-        write_text(raw_dir / "fuzz-coverage.xml", coverage_xml(fuzz_coverage));
+    const CoverageReport fuzz_coverage = parse_coverage_report(raw_dir / "fuzz-coverage.json", args.source_root, false);
+    if (fuzz_coverage.totals.available) {
+        write_text(raw_dir / "fuzz-coverage.xml", coverage_xml(fuzz_coverage.totals));
     }
 
     std::ostringstream report;
@@ -1591,23 +2670,9 @@ int main(int argc, char** argv) {
            << "\"grade\":" << quote(overall_grade) << ","
            << "\"formula\":" << quote("weighted average of routine lanes using configured weights") << ","
            << "\"summary\":"
-           << quote("Advisory quality score with " + std::to_string(degraded_count) + " degraded lanes and " +
-                    std::to_string(failed_count) + " failed lanes.") << ","
+           << quote(overall_summary) << ","
            << "\"would_fail_gate\":" << json_bool(overall_would_fail) << "},";
-    report << "\"quality_vector\":[";
-    for (std::size_t index = 0; index < weighted.size(); ++index) {
-        if (index != 0) {
-            report << ",";
-        }
-        const auto& [weight, lane] = weighted[index];
-        report << "{"
-               << "\"slug\":" << quote(lane->slug) << ","
-               << "\"score\":" << format_double(lane->score) << ","
-               << "\"grade\":" << quote(lane->grade) << ","
-               << "\"weight\":" << format_double(weight) << ","
-               << "\"weighted_score\":" << format_double(weight * lane->score) << "}";
-    }
-    report << "],";
+    report << "\"quality_vector\":" << quality_vector_json(lanes) << ",";
     report << "\"lanes\":[";
     for (std::size_t index = 0; index < lanes.size(); ++index) {
         if (index != 0) {
@@ -1627,7 +2692,13 @@ int main(int argc, char** argv) {
     }
 
     if (!write_text(args.report_root / "index.html",
-                    html_for_report(format_double(overall_score), overall_grade, lanes, args.history_label))) {
+                    html_for_report(format_double(overall_score),
+                                    overall_grade,
+                                    overall_summary,
+                                    overall_would_fail,
+                                    lanes,
+                                    args.history_label,
+                                    args.source_root))) {
         std::cerr << "Unable to write index.html\n";
         return 1;
     }

@@ -194,13 +194,14 @@ bool write_runtime_bundle(const std::filesystem::path& directory,
 
     diagnostics << "]\n}\n";
 
-    log << "{\"event\":\"startup\",\"service\":\"" << json_escape(config.service_name)
-        << "\",\"generated_at\":\"" << iso8601_now() << "\"}\n";
-    log << "{\"event\":\"metrics\",\"average_latency_ms\":" << std::fixed << std::setprecision(3)
-        << result.metrics.average_latency_ms << ",\"p95_latency_ms\":" << result.metrics.p95_latency_ms
-        << ",\"peak_memory_bytes\":" << result.metrics.peak_memory_bytes << "}\n";
-    log << "{\"event\":\"shutdown\",\"accepted_messages\":" << result.metrics.accepted_messages
-        << ",\"rejected_messages\":" << result.metrics.rejected_messages << "}\n";
+    log << "{\"level\":\"info\",\"message\":\"startup\",\"event\":\"startup\",\"service\":\""
+        << json_escape(config.service_name) << "\",\"generated_at\":\"" << iso8601_now() << "\"}\n";
+    log << "{\"level\":\"info\",\"message\":\"metrics\",\"event\":\"metrics\",\"average_latency_ms\":"
+        << std::fixed << std::setprecision(3) << result.metrics.average_latency_ms << ",\"p95_latency_ms\":"
+        << result.metrics.p95_latency_ms << ",\"peak_memory_bytes\":" << result.metrics.peak_memory_bytes << "}\n";
+    log << "{\"level\":\"info\",\"message\":\"shutdown\",\"event\":\"shutdown\",\"accepted_messages\":"
+        << result.metrics.accepted_messages << ",\"rejected_messages\":" << result.metrics.rejected_messages
+        << "}\n";
 
     return true;
 }
