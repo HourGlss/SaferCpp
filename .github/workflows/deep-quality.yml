@@ -11,12 +11,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.7'
+
       - name: Install deep-check toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y clang clang-tidy clang-format llvm lld doxygen
           echo "CC=clang" >> "$GITHUB_ENV"
           echo "CXX=clang++" >> "$GITHUB_ENV"
+
+      - name: Install OSV-Scanner
+        run: |
+          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.3.1
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
 
       - name: Install OCLint for complexity analysis
         continue-on-error: true
@@ -38,7 +47,19 @@ jobs:
           cmake --preset tsan
           cmake --build --preset tsan || true
 
+      - name: Append deep operator summary
+        if: always()
+        run: |
+          if [ -f reports/latest/operator-summary.md ]; then
+            cat reports/latest/operator-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo ""
+            echo "- Deep workflow executed mutation testing and sanitizer builds."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload deep report artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: deep-quality-report

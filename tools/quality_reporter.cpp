@@ -11,6 +11,7 @@
 #include <numeric>
 #include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -74,7 +75,9 @@ struct JUnitMetrics {
     bool available{false};
     int tests{0};
     int failures{0};
+    int skipped{0};
     double pass_rate{0.0};
+    std::vector<std::string> test_names;
 };
 
 struct BenchmarkMetrics {
@@ -99,8 +102,14 @@ struct FuzzTargetInfo {
     std::string name;
     std::string ingress;
     int corpus_file_count{0};
+    int replay_case_count{0};
+    int replay_case_pass_count{0};
     int generated_case_count{0};
     int executed_case_count{0};
+    int rejected_case_count{0};
+    int warning_case_count{0};
+    int interesting_case_count{0};
+    std::vector<std::string> observed_categories;
     std::vector<std::string> corpus_files;
 };
 
@@ -171,6 +180,15 @@ struct CliArgs {
     fs::path report_root;
     std::string history_label{"manual"};
     bool deep_mode{false};
+};
+
+struct ToolAvailability {
+    std::string slug;
+    std::string title;
+    std::string expected_in;
+    bool available{false};
+    std::vector<std::string> impacted_lanes;
+    std::string note;
 };
 
 struct CoverageThreshold {
@@ -860,11 +878,20 @@ JUnitMetrics parse_junit(const fs::path& path) {
     metrics.available = true;
     const auto tests = regex_number(xml, "tests=\"([0-9]+)\"");
     const auto failures = regex_number(xml, "failures=\"([0-9]+)\"");
+    const auto skipped = regex_number(xml, "skipped=\"([0-9]+)\"");
     metrics.tests = tests ? static_cast<int>(*tests) : 0;
     metrics.failures = failures ? static_cast<int>(*failures) : 0;
+    metrics.skipped = skipped ? static_cast<int>(*skipped) : 0;
     if (metrics.tests > 0) {
         metrics.pass_rate =
             100.0 * static_cast<double>(metrics.tests - metrics.failures) / static_cast<double>(metrics.tests);
+    }
+
+    static const std::regex testcase_pattern(R"ctest(testcase name="([^"]+)")ctest");
+    for (std::sregex_iterator match(xml.begin(), xml.end(), testcase_pattern), end; match != end; ++match) {
+        if (match->size() > 1) {
+            metrics.test_names.push_back((*match)[1].str());
+        }
     }
     return metrics;
 }
@@ -923,6 +950,19 @@ int count_json_log_lines(const std::string& text) {
         if (!stripped.empty() && stripped.front() == '{' && stripped.back() == '}') {
             ++count;
         }
+    }
+    return count;
+}
+
+int count_replay_manifest_cases(const fs::path& path) {
+    std::istringstream lines(read_text(path));
+    int count = 0;
+    for (std::string line; std::getline(lines, line);) {
+        const auto stripped = trim(line);
+        if (stripped.empty() || stripped.starts_with('#')) {
+            continue;
+        }
+        ++count;
     }
     return count;
 }
@@ -987,6 +1027,108 @@ std::string json_optional_string(const std::optional<std::string>& value) {
     return value ? quote(*value) : "null";
 }
 
+std::vector<std::string> detected_dynamic_suites(const JUnitMetrics& metrics) {
+    std::set<std::string> suites;
+    for (const auto& test_name : metrics.test_names) {
+        if (!test_name.starts_with("saferc.unit.")) {
+            continue;
+        }
+        const auto suffix = test_name.substr(std::string("saferc.unit.").size());
+        const auto separator = suffix.find('.');
+        if (separator == std::string::npos) {
+            continue;
+        }
+        suites.insert(suffix.substr(0, separator));
+    }
+    return {suites.begin(), suites.end()};
+}
+
+int count_replay_case_tests(const JUnitMetrics& metrics) {
+    int count = 0;
+    for (const auto& test_name : metrics.test_names) {
+        if (!test_name.starts_with("saferc.unit.replay.")) {
+            continue;
+        }
+        if (test_name.ends_with(".manifest-loads") || test_name.ends_with(".full-corpus")) {
+            continue;
+        }
+        ++count;
+    }
+    return count;
+}
+
+std::vector<ToolAvailability> build_tool_availability(const std::map<std::string, std::string>& metadata) {
+    return {
+        {"clang-format",
+         "clang-format",
+         "routine",
+         as_bool(metadata, "clang_format_available"),
+         {"static-correctness"},
+         "Formatter evidence for the routine static lane."},
+        {"clang-tidy",
+         "clang-tidy",
+         "routine",
+         as_bool(metadata, "clang_tidy_available"),
+         {"static-correctness", "security"},
+         "Primary static-analysis engine and the base for security-focused tidy checks."},
+        {"llvm-profdata",
+         "llvm-profdata",
+         "routine",
+         as_bool(metadata, "llvm_profdata_available"),
+         {"coverage", "adversarial-robustness"},
+         "Needed to merge Clang source-based coverage profiles."},
+        {"llvm-cov",
+         "llvm-cov",
+         "routine",
+         as_bool(metadata, "llvm_cov_available"),
+         {"coverage", "adversarial-robustness"},
+         "Needed to export runtime and adversarial coverage summaries."},
+        {"doxygen",
+         "Doxygen",
+         "routine",
+         as_bool(metadata, "doxygen_available"),
+         {"documentation"},
+         "Publishes the mirrored API documentation artifact."},
+        {"osv-scanner",
+         "OSV-Scanner",
+         "routine",
+         as_bool(metadata, "osv_scanner_available"),
+         {"security"},
+         "Supplies dependency advisory evidence for the security lane."},
+        {"cpack",
+         "CPack",
+         "routine",
+         as_bool(metadata, "cpack_available"),
+         {"buildability"},
+         "Provides the packaging smoke evidence in the buildability lane."},
+        {"oclint",
+         "OCLint",
+         "routine-optional",
+         as_bool(metadata, "oclint_available"),
+         {},
+         "Optional complexity evidence. When missing, the heuristic complexity fallback stays active."}};
+}
+
+std::string tool_availability_json(const std::vector<ToolAvailability>& tools) {
+    std::ostringstream output;
+    output << "[";
+    for (std::size_t index = 0; index < tools.size(); ++index) {
+        if (index != 0) {
+            output << ",";
+        }
+        output << "{"
+               << "\"slug\":" << quote(tools[index].slug) << ","
+               << "\"title\":" << quote(tools[index].title) << ","
+               << "\"expected_in\":" << quote(tools[index].expected_in) << ","
+               << "\"available\":" << json_bool(tools[index].available) << ","
+               << "\"status\":" << quote(tools[index].available ? "available" : "missing") << ","
+               << "\"impacted_lanes\":" << json_string_array(tools[index].impacted_lanes) << ","
+               << "\"note\":" << quote(tools[index].note) << "}";
+    }
+    output << "]";
+    return output.str();
+}
+
 std::string artifacts_json_map(const std::vector<Artifact>& artifacts) {
     std::ostringstream output;
     output << "{";
@@ -1048,8 +1190,14 @@ std::string fuzz_targets_json(const FuzzReport& report) {
                << "\"name\":" << quote(target.name) << ","
                << "\"ingress\":" << quote(target.ingress) << ","
                << "\"corpus_file_count\":" << json_int(target.corpus_file_count) << ","
+               << "\"replay_case_count\":" << json_int(target.replay_case_count) << ","
+               << "\"replay_case_pass_count\":" << json_int(target.replay_case_pass_count) << ","
                << "\"generated_case_count\":" << json_int(target.generated_case_count) << ","
                << "\"executed_case_count\":" << json_int(target.executed_case_count) << ","
+               << "\"rejected_case_count\":" << json_int(target.rejected_case_count) << ","
+               << "\"warning_case_count\":" << json_int(target.warning_case_count) << ","
+               << "\"interesting_case_count\":" << json_int(target.interesting_case_count) << ","
+               << "\"observed_categories\":" << json_string_array(target.observed_categories) << ","
                << "\"corpus_files\":" << json_string_array(target.corpus_files) << "}";
     }
     output << "]";
@@ -1075,8 +1223,19 @@ FuzzReport parse_fuzz_report(const fs::path& path) {
         target.name = json_string_or(entry.get("name"), "adversarial-smoke");
         target.ingress = json_string_or(entry.get("ingress"), "saferc::ingest_message");
         target.corpus_file_count = json_int_or(entry.get("corpus_file_count"));
+        target.replay_case_count = json_int_or(entry.get("replay_case_count"));
+        target.replay_case_pass_count = json_int_or(entry.get("replay_case_pass_count"));
         target.generated_case_count = json_int_or(entry.get("generated_case_count"));
         target.executed_case_count = json_int_or(entry.get("executed_case_count"));
+        target.rejected_case_count = json_int_or(entry.get("rejected_case_count"));
+        target.warning_case_count = json_int_or(entry.get("warning_case_count"));
+        target.interesting_case_count = json_int_or(entry.get("interesting_case_count"));
+        if (const auto* observed_categories = entry.get("observed_categories");
+            observed_categories != nullptr && observed_categories->is_array()) {
+            for (const auto& category : observed_categories->array_value) {
+                target.observed_categories.push_back(json_string_or(&category));
+            }
+        }
         if (const auto* corpus_files = entry.get("corpus_files"); corpus_files != nullptr && corpus_files->is_array()) {
             for (const auto& corpus_file : corpus_files->array_value) {
                 target.corpus_files.push_back(json_string_or(&corpus_file));
@@ -1602,6 +1761,17 @@ std::string join_notes(const std::vector<std::string>& notes) {
     return joined.str();
 }
 
+std::string join_values(const std::vector<std::string>& values, std::string_view delimiter) {
+    std::ostringstream joined;
+    for (std::size_t index = 0; index < values.size(); ++index) {
+        if (index != 0) {
+            joined << delimiter;
+        }
+        joined << values[index];
+    }
+    return joined.str();
+}
+
 std::string hotspots_json(const std::vector<FunctionInfo>& hotspots) {
     std::ostringstream output;
     output << "[";
@@ -1783,23 +1953,56 @@ Lane build_static_lane(const fs::path& raw_dir, const std::map<std::string, std:
     return lane;
 }
 
-Lane build_dynamic_lane(const fs::path& raw_dir, const std::map<std::string, std::string>& metadata) {
+Lane build_dynamic_lane(const fs::path& raw_dir,
+                        const fs::path& source_root,
+                        const std::map<std::string, std::string>& metadata) {
     Lane lane;
     lane.slug = "dynamic-correctness";
     lane.title = "Dynamic Correctness";
-    lane.formula = "100% test pass rate";
+    lane.formula = "70% CTest pass rate + 15% focused suite coverage + 15% replay corpus validation coverage";
 
     const JUnitMetrics junit = parse_junit(raw_dir / "ctest-junit.xml");
-    assign_lane_score(lane, junit.available ? junit.pass_rate : 0.0);
+    const auto suites = detected_dynamic_suites(junit);
+    constexpr int kExpectedFocusedSuites = 4;
+    const double suite_coverage =
+        junit.available ? percentage(static_cast<double>(suites.size()), static_cast<double>(kExpectedFocusedSuites))
+                        : 0.0;
+    const int expected_replay_cases = count_replay_manifest_cases(source_root / "fuzz/corpus/replay_manifest.txt");
+    const int executed_replay_case_tests = count_replay_case_tests(junit);
+    const double replay_coverage = (junit.available && expected_replay_cases > 0)
+                                       ? percentage(static_cast<double>(executed_replay_case_tests),
+                                                    static_cast<double>(expected_replay_cases))
+                                       : 0.0;
+
+    assign_lane_score(lane, 0.70 * (junit.available ? junit.pass_rate : 0.0) + 0.15 * suite_coverage +
+                                0.15 * replay_coverage);
     const bool tests_ok = as_int(metadata, "tests_exit", 1) == 0;
-    lane.status = tests_ok ? (junit.available ? "passed" : "degraded") : "failed";
+    lane.status = !tests_ok
+                      ? "failed"
+                      : (!junit.available || static_cast<int>(suites.size()) < kExpectedFocusedSuites ||
+                         executed_replay_case_tests < expected_replay_cases)
+                            ? "degraded"
+                            : "passed";
     lane.summary = junit.available ? ("Pass rate: " + format_double(junit.pass_rate) + "% across " +
-                                      std::to_string(junit.tests) + " tests.")
+                                      std::to_string(junit.tests) + " tests spanning " +
+                                      std::to_string(suites.size()) + "/" +
+                                      std::to_string(kExpectedFocusedSuites) +
+                                      " focused suites; replay cases executed " +
+                                      std::to_string(executed_replay_case_tests) + "/" +
+                                      std::to_string(expected_replay_cases) + ".")
                                    : "JUnit evidence was not available.";
     lane.would_fail_gate = lane.status == "failed" || lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"pass_rate", json_number(junit.pass_rate)},
                     {"tests", json_int(junit.tests)},
                     {"failures", json_int(junit.failures)},
+                    {"skipped", json_int(junit.skipped)},
+                    {"focused_suite_coverage", json_number(suite_coverage)},
+                    {"focused_suite_count", json_int(static_cast<int>(suites.size()))},
+                    {"focused_suite_total", json_int(kExpectedFocusedSuites)},
+                    {"focused_suites", json_string_array(suites)},
+                    {"replay_case_coverage", json_number(replay_coverage)},
+                    {"replay_case_tests", json_int(executed_replay_case_tests)},
+                    {"replay_case_total", json_int(expected_replay_cases)},
                     {"scored_source_scope", std::string("[\"src/**\"]")}};
     lane.artifacts = {{"ctest stdout", "raw/ctest-stdout.txt"},
                       {"ctest stderr", "raw/ctest-stderr.txt"},
@@ -1809,6 +2012,14 @@ Lane build_dynamic_lane(const fs::path& raw_dir, const std::map<std::string, std
     }
     if (!tests_ok) {
         lane.findings.push_back("Routine test execution failed.");
+    }
+    if (junit.available && static_cast<int>(suites.size()) < kExpectedFocusedSuites) {
+        lane.findings.push_back("Focused dynamic suites are incomplete; expected config, ingest, diagnostics, and replay coverage.");
+    }
+    if (expected_replay_cases == 0) {
+        lane.notes.push_back("Replay manifest is empty, so replay validation coverage was zero.");
+    } else if (executed_replay_case_tests < expected_replay_cases) {
+        lane.findings.push_back("Replay corpus validation did not execute one test per checked-in interesting input.");
     }
     return lane;
 }
@@ -1820,31 +2031,82 @@ Lane build_adversarial_lane(const fs::path& raw_dir,
     lane.slug = "adversarial-robustness";
     lane.title = "Adversarial Robustness";
     lane.formula =
-        "35% fuzz pass rate + 25% runtime line coverage under fuzz + 20% runtime function coverage + 20% runtime branch/region coverage";
+        "25% adversarial pass rate + 25% replay/regression usefulness + 20% runtime line coverage under adversarial inputs + 15% runtime function coverage + 15% runtime branch/region coverage";
 
     const bool fuzz_ok = as_int(metadata, "fuzz_exit", 1) == 0;
     const JUnitMetrics junit = parse_junit(raw_dir / "fuzz-junit.xml");
     const CoverageReport coverage = parse_coverage_report(raw_dir / "fuzz-coverage.json", source_root, false);
     const FuzzReport fuzz_report = parse_fuzz_report(raw_dir / "fuzz-targets.json");
     const double pass_rate = junit.available ? junit.pass_rate : (fuzz_ok ? 100.0 : 0.0);
-    assign_lane_score(
-        lane,
-        0.35 * pass_rate + 0.25 * coverage.totals.line + 0.20 * coverage.totals.functions +
-            0.20 * coverage.totals.regions
-    );
+
+    int corpus_file_count = 0;
+    int replay_case_count = 0;
+    int replay_case_pass_count = 0;
+    int generated_case_count = 0;
+    int executed_case_count = 0;
+    int rejected_case_count = 0;
+    int warning_case_count = 0;
+    int interesting_case_count = 0;
+    std::set<std::string> observed_categories;
+    for (const auto& target : fuzz_report.targets) {
+        corpus_file_count += target.corpus_file_count;
+        replay_case_count += target.replay_case_count;
+        replay_case_pass_count += target.replay_case_pass_count;
+        generated_case_count += target.generated_case_count;
+        executed_case_count += target.executed_case_count;
+        rejected_case_count += target.rejected_case_count;
+        warning_case_count += target.warning_case_count;
+        interesting_case_count += target.interesting_case_count;
+        observed_categories.insert(target.observed_categories.begin(), target.observed_categories.end());
+    }
+
+    const double replay_pass_rate = replay_case_count > 0
+                                        ? percentage(static_cast<double>(replay_case_pass_count),
+                                                     static_cast<double>(replay_case_count))
+                                        : 0.0;
+    const double category_diversity_score =
+        percentage(static_cast<double>(observed_categories.size()), 5.0);
+    const double interesting_signal_score =
+        executed_case_count > 0
+            ? percentage(static_cast<double>(interesting_case_count), static_cast<double>(executed_case_count))
+            : 0.0;
+    const double replay_usefulness_score =
+        clamp_score(0.60 * replay_pass_rate + 0.20 * category_diversity_score + 0.20 * interesting_signal_score);
+
+    assign_lane_score(lane,
+                      0.25 * pass_rate + 0.25 * replay_usefulness_score + 0.20 * coverage.totals.line +
+                          0.15 * coverage.totals.functions + 0.15 * coverage.totals.regions);
     lane.status = !fuzz_ok
                       ? "failed"
-                      : (!coverage.totals.available || !fuzz_report.available || !junit.available) ? "degraded"
-                                                                                                     : "passed";
+                      : (!coverage.totals.available || !fuzz_report.available || !junit.available ||
+                         replay_case_count == 0)
+                            ? "degraded"
+                            : "passed";
     lane.summary = "Adversarial smoke " + std::string(fuzz_ok ? "completed" : "failed") +
-                   "; reached " + std::to_string(coverage.reached_files.size()) + " production files across " +
-                   std::to_string(fuzz_report.targets.size()) + " target(s).";
+                   "; corpus " + std::to_string(corpus_file_count) + ", generated " +
+                   std::to_string(generated_case_count) + ", replay " +
+                   std::to_string(replay_case_pass_count) + "/" + std::to_string(replay_case_count) +
+                   ", reached " + std::to_string(coverage.reached_files.size()) +
+                   " production files across " + std::to_string(fuzz_report.targets.size()) + " target(s).";
     lane.would_fail_gate = lane.status == "failed" || lane_score_or_zero(lane) < kAdvisoryGateScore;
     lane.metrics = {{"pass_rate", json_number(pass_rate)},
+                    {"replay_regression_usefulness", json_number(replay_usefulness_score)},
+                    {"replay_pass_rate", json_number(replay_pass_rate)},
+                    {"category_diversity_score", json_number(category_diversity_score)},
+                    {"interesting_signal_score", json_number(interesting_signal_score)},
                     {"line_coverage", json_number(coverage.totals.line)},
                     {"function_coverage", json_number(coverage.totals.functions)},
                     {"branch_or_region_coverage", json_number(coverage.totals.regions)},
                     {"target_count", json_int(static_cast<int>(fuzz_report.targets.size()))},
+                    {"corpus_file_count", json_int(corpus_file_count)},
+                    {"replay_case_count", json_int(replay_case_count)},
+                    {"replay_case_pass_count", json_int(replay_case_pass_count)},
+                    {"generated_case_count", json_int(generated_case_count)},
+                    {"executed_case_count", json_int(executed_case_count)},
+                    {"rejected_case_count", json_int(rejected_case_count)},
+                    {"warning_case_count", json_int(warning_case_count)},
+                    {"interesting_case_count", json_int(interesting_case_count)},
+                    {"observed_categories", json_string_array(observed_categories)},
                     {"targets", fuzz_targets_json(fuzz_report)},
                     {"reached_source_files", json_string_array(coverage.reached_files)},
                     {"reached_source_file_count", json_int(static_cast<int>(coverage.reached_files.size()))},
@@ -1855,12 +2117,16 @@ Lane build_adversarial_lane(const fs::path& raw_dir,
                       {"fuzz coverage json", "raw/fuzz-coverage.json"},
                       {"fuzz coverage xml", "raw/fuzz-coverage.xml"},
                       {"fuzz targets json", "raw/fuzz-targets.json"},
+                      {"adversarial evidence", "raw/adversarial-evidence.json"},
                       {"fuzz crashes", "raw/crashes"}};
     if (!coverage.totals.available) {
         lane.notes.push_back("Fuzz coverage evidence was unavailable. Build with Clang and llvm-cov to populate it.");
     }
     if (!fuzz_report.available) {
         lane.notes.push_back("The adversarial harness did not emit target-level metadata.");
+    }
+    if (replay_case_count == 0) {
+        lane.notes.push_back("Replay/regression corpus metadata was missing from the adversarial harness.");
     }
     if (!junit.available) {
         lane.notes.push_back("Fuzz JUnit output was missing, so pass-rate evidence fell back to the process exit code.");
@@ -1870,6 +2136,9 @@ Lane build_adversarial_lane(const fs::path& raw_dir,
     }
     if (coverage.reached_files.empty()) {
         lane.findings.push_back("No src/ or include/ production files were reached by the adversarial coverage run.");
+    }
+    if (replay_case_count > 0 && replay_case_pass_count < replay_case_count) {
+        lane.findings.push_back("Replay corpus expectations drifted from current ingest behavior.");
     }
     return lane;
 }
@@ -2334,7 +2603,8 @@ std::string known_gaps_json(const std::vector<Lane>& lanes) {
 
 std::string artifacts_json() {
     return "{\"json\":\"quality-report.json\",\"html\":\"index.html\",\"png\":\"score-summary.png\","
-           "\"score_chart\":\"score-summary.png\",\"raw_dir\":\"raw\",\"runtime_dir\":\"runtime\"}";
+           "\"score_chart\":\"score-summary.png\",\"operator_summary_markdown\":\"operator-summary.md\","
+           "\"raw_dir\":\"raw\",\"runtime_dir\":\"runtime\"}";
 }
 
 std::string quality_vector_json(const std::vector<Lane>& lanes) {
@@ -2354,6 +2624,326 @@ std::string quality_vector_json(const std::vector<Lane>& lanes) {
            << "\"security_and_supply_chain\":" << json_optional_number(scores["security"]) << ","
            << "\"documentation_and_explainability\":" << json_optional_number(scores["documentation"]) << ","
            << "\"operational_diagnosability\":" << json_optional_number(scores["diagnosability"]) << "}";
+    return output.str();
+}
+
+std::vector<const Lane*> weakest_scored_lanes(const std::vector<Lane>& lanes, const std::size_t count) {
+    std::vector<const Lane*> scored;
+    for (const auto& lane : lanes) {
+        if (lane.score) {
+            scored.push_back(&lane);
+        }
+    }
+    std::sort(scored.begin(), scored.end(), [](const Lane* lhs, const Lane* rhs) {
+        if (lane_score_or_zero(*lhs) != lane_score_or_zero(*rhs)) {
+            return lane_score_or_zero(*lhs) < lane_score_or_zero(*rhs);
+        }
+        return lhs->title < rhs->title;
+    });
+    if (scored.size() > count) {
+        scored.resize(count);
+    }
+    return scored;
+}
+
+std::string weakest_lanes_json(const std::vector<Lane>& lanes, const std::size_t count) {
+    const auto weakest = weakest_scored_lanes(lanes, count);
+    std::ostringstream output;
+    output << "[";
+    for (std::size_t index = 0; index < weakest.size(); ++index) {
+        if (index != 0) {
+            output << ",";
+        }
+        output << "{"
+               << "\"slug\":" << quote(weakest[index]->slug) << ","
+               << "\"title\":" << quote(weakest[index]->title) << ","
+               << "\"status\":" << quote(weakest[index]->status) << ","
+               << "\"score\":" << json_optional_number(weakest[index]->score) << ","
+               << "\"grade\":" << json_optional_string(weakest[index]->grade) << ","
+               << "\"summary\":" << quote(weakest[index]->summary) << "}";
+    }
+    output << "]";
+    return output.str();
+}
+
+std::string top_hotspots_json(const SourceAnalysis& analysis, const std::size_t count) {
+    std::ostringstream output;
+    output << "[";
+    const std::size_t limit = std::min(count, analysis.hotspots.size());
+    for (std::size_t index = 0; index < limit; ++index) {
+        if (index != 0) {
+            output << ",";
+        }
+        const auto& hotspot = analysis.hotspots[index];
+        output << "{"
+               << "\"file\":" << quote(hotspot.file) << ","
+               << "\"function\":" << quote(hotspot.name) << ","
+               << "\"line\":" << json_int(hotspot.start_line) << ","
+               << "\"complexity\":" << json_int(hotspot.complexity) << ","
+               << "\"grade\":" << json_number(hotspot.grade) << "}";
+    }
+    output << "]";
+    return output.str();
+}
+
+std::string degraded_lanes_json(const std::vector<Lane>& lanes) {
+    std::ostringstream output;
+    output << "[";
+    bool first = true;
+    for (const auto& lane : lanes) {
+        if (lane.status == "passed") {
+            continue;
+        }
+        if (!first) {
+            output << ",";
+        }
+        first = false;
+        output << "{"
+               << "\"slug\":" << quote(lane.slug) << ","
+               << "\"title\":" << quote(lane.title) << ","
+               << "\"status\":" << quote(lane.status) << ","
+               << "\"score\":" << json_optional_number(lane.score) << ","
+               << "\"summary\":" << quote(lane.summary) << "}";
+    }
+    output << "]";
+    return output.str();
+}
+
+std::string operator_summary_json(const double overall_score,
+                                  const std::string& overall_grade,
+                                  const std::string& overall_status,
+                                  const bool overall_would_fail,
+                                  const std::vector<Lane>& lanes,
+                                  const SourceAnalysis& analysis,
+                                  const JUnitMetrics& dynamic_junit,
+                                  const FuzzReport& fuzz_report,
+                                  const CoverageReport& fuzz_coverage,
+                                  const std::string& known_gaps,
+                                  const std::string& planned_deep_checks,
+                                  const std::vector<ToolAvailability>& tools) {
+    int corpus_file_count = 0;
+    int replay_case_count = 0;
+    int replay_case_pass_count = 0;
+    int generated_case_count = 0;
+    int executed_case_count = 0;
+    for (const auto& target : fuzz_report.targets) {
+        corpus_file_count += target.corpus_file_count;
+        replay_case_count += target.replay_case_count;
+        replay_case_pass_count += target.replay_case_pass_count;
+        generated_case_count += target.generated_case_count;
+        executed_case_count += target.executed_case_count;
+    }
+
+    std::ostringstream output;
+    output << "{"
+           << "\"overall_score\":" << json_number(overall_score) << ","
+           << "\"overall_grade\":" << quote(overall_grade) << ","
+           << "\"overall_status\":" << quote(overall_status) << ","
+           << "\"would_fail_gate\":" << json_bool(overall_would_fail) << ","
+           << "\"weakest_lanes\":" << weakest_lanes_json(lanes, 3) << ","
+           << "\"top_hotspots\":" << top_hotspots_json(analysis, 3) << ","
+           << "\"test_counts\":{"
+           << "\"tests\":" << json_int(dynamic_junit.tests) << ","
+           << "\"failures\":" << json_int(dynamic_junit.failures) << ","
+           << "\"skipped\":" << json_int(dynamic_junit.skipped) << "},"
+           << "\"adversarial_evidence\":{"
+           << "\"target_count\":" << json_int(static_cast<int>(fuzz_report.targets.size())) << ","
+           << "\"corpus_file_count\":" << json_int(corpus_file_count) << ","
+           << "\"replay_case_count\":" << json_int(replay_case_count) << ","
+           << "\"replay_case_pass_count\":" << json_int(replay_case_pass_count) << ","
+           << "\"generated_case_count\":" << json_int(generated_case_count) << ","
+           << "\"executed_case_count\":" << json_int(executed_case_count) << ","
+           << "\"reached_source_file_count\":" << json_int(static_cast<int>(fuzz_coverage.reached_files.size()))
+           << ","
+           << "\"reached_source_files\":" << json_string_array(fuzz_coverage.reached_files) << "},"
+           << "\"degraded_lanes\":" << degraded_lanes_json(lanes) << ","
+           << "\"known_gaps\":" << known_gaps << ","
+           << "\"planned_deep_checks\":" << planned_deep_checks << ","
+           << "\"tool_availability\":" << tool_availability_json(tools) << "}";
+    return output.str();
+}
+
+std::string tool_availability_html(const std::vector<ToolAvailability>& tools) {
+    if (tools.empty()) {
+        return "<p>None.</p>";
+    }
+    std::ostringstream html;
+    html << "<table class=\"metrics\">";
+    for (const auto& tool : tools) {
+        html << "<tr><th>" << html_escape(tool.title) << "</th><td><strong>"
+             << (tool.available ? "available" : "missing") << "</strong> <code>"
+             << html_escape(tool.expected_in) << "</code>";
+        if (!tool.impacted_lanes.empty()) {
+            html << "<br>Impacts: " << html_escape(join_values(tool.impacted_lanes, ", "));
+        }
+        if (!tool.note.empty()) {
+            html << "<br>" << html_escape(tool.note);
+        }
+        html << "</td></tr>";
+    }
+    html << "</table>";
+    return html.str();
+}
+
+std::string summary_list_html(const std::string& json_text,
+                              const std::string& primary_key,
+                              const std::string& secondary_key) {
+    const auto parsed = parse_json_text(json_text);
+    if (!parsed || !parsed->is_array() || parsed->array_value.empty()) {
+        return "<p>None.</p>";
+    }
+
+    std::ostringstream html;
+    html << "<ul>";
+    for (const auto& item : parsed->array_value) {
+        const std::string primary = json_string_or(item.get(primary_key));
+        const std::string secondary = json_string_or(item.get(secondary_key));
+        html << "<li><strong>" << html_escape(primary) << "</strong>";
+        if (!secondary.empty()) {
+            html << ": " << html_escape(secondary);
+        }
+        html << "</li>";
+    }
+    html << "</ul>";
+    return html.str();
+}
+
+std::string operator_summary_markdown(const double overall_score,
+                                      const std::string& overall_grade,
+                                      const std::string& overall_status,
+                                      const bool overall_would_fail,
+                                      const std::vector<Lane>& lanes,
+                                      const SourceAnalysis& analysis,
+                                      const JUnitMetrics& dynamic_junit,
+                                      const FuzzReport& fuzz_report,
+                                      const CoverageReport& fuzz_coverage,
+                                      const std::vector<ToolAvailability>& tools) {
+    int corpus_file_count = 0;
+    int replay_case_count = 0;
+    int replay_case_pass_count = 0;
+    int generated_case_count = 0;
+    int executed_case_count = 0;
+    for (const auto& target : fuzz_report.targets) {
+        corpus_file_count += target.corpus_file_count;
+        replay_case_count += target.replay_case_count;
+        replay_case_pass_count += target.replay_case_pass_count;
+        generated_case_count += target.generated_case_count;
+        executed_case_count += target.executed_case_count;
+    }
+
+    std::ostringstream markdown;
+    markdown << "# SaferCpp Quality Summary\n\n";
+    markdown << "- Overall: " << format_double(overall_score) << " " << overall_grade << " (`" << overall_status
+             << "`, would_fail_gate=" << (overall_would_fail ? "true" : "false") << ")\n";
+
+    const auto weakest = weakest_scored_lanes(lanes, 3);
+    if (!weakest.empty()) {
+        markdown << "- Weakest lanes: ";
+        for (std::size_t index = 0; index < weakest.size(); ++index) {
+            if (index != 0) {
+                markdown << "; ";
+            }
+            markdown << weakest[index]->title << " "
+                     << (weakest[index]->score ? format_double(*weakest[index]->score) + "/100"
+                                               : std::string("Informational"))
+                     << " " << weakest[index]->grade.value_or({});
+        }
+        markdown << '\n';
+    }
+
+    if (!analysis.hotspots.empty()) {
+        const auto& hotspot = analysis.hotspots.front();
+        markdown << "- Worst hotspot: " << hotspot.file << ":" << hotspot.start_line << " " << hotspot.name
+                 << " complexity=" << hotspot.complexity << " grade=" << format_double(hotspot.grade) << '\n';
+    }
+
+    markdown << "- Tests: " << dynamic_junit.tests << " executed, " << dynamic_junit.failures << " failed, "
+             << dynamic_junit.skipped << " skipped\n";
+    markdown << "- Adversarial evidence: targets=" << fuzz_report.targets.size()
+             << ", corpus=" << corpus_file_count << ", generated=" << generated_case_count
+             << ", executed=" << executed_case_count << ", replay=" << replay_case_pass_count << "/"
+             << replay_case_count << ", reached_files=" << fuzz_coverage.reached_files.size() << '\n';
+
+    std::vector<std::string> degraded_lanes;
+    for (const auto& lane : lanes) {
+        if (lane.status != "passed") {
+            degraded_lanes.push_back(lane.title + " (" + lane.status + ")");
+        }
+    }
+    markdown << "- Degraded lanes: "
+             << (degraded_lanes.empty() ? std::string("none") : join_values(degraded_lanes, "; ")) << '\n';
+
+    std::vector<std::string> missing_routine_tools;
+    for (const auto& tool : tools) {
+        if (!tool.available && tool.expected_in == "routine") {
+            missing_routine_tools.push_back(tool.title);
+        }
+    }
+
+    std::vector<std::string> gap_titles;
+    for (const auto& lane : lanes) {
+        if (!lane.notes.empty()) {
+            gap_titles.push_back(lane.title);
+        }
+    }
+    const auto mutation_lane = std::find_if(lanes.begin(), lanes.end(), [](const Lane& lane) {
+        return lane.slug == "mutation-testing";
+    });
+
+    markdown << "- Missing routine tools: "
+             << (missing_routine_tools.empty() ? std::string("none")
+                                              : join_values(missing_routine_tools, ", "))
+             << '\n';
+    markdown << "- Known gaps: "
+             << (gap_titles.empty() ? std::string("none") : join_values(gap_titles, ", ")) << '\n';
+    markdown << "- Deep checks: mutation="
+             << (mutation_lane == lanes.end() ? std::string("lane unavailable") : mutation_lane->summary)
+             << "; ASan/UBSan, TSan, and extended fuzzing stay in deep workflows\n";
+    return markdown.str();
+}
+
+std::string adversarial_evidence_json(const Lane& lane,
+                                      const FuzzReport& fuzz_report,
+                                      const CoverageReport& fuzz_coverage) {
+    int corpus_file_count = 0;
+    int replay_case_count = 0;
+    int replay_case_pass_count = 0;
+    int generated_case_count = 0;
+    int executed_case_count = 0;
+    for (const auto& target : fuzz_report.targets) {
+        corpus_file_count += target.corpus_file_count;
+        replay_case_count += target.replay_case_count;
+        replay_case_pass_count += target.replay_case_pass_count;
+        generated_case_count += target.generated_case_count;
+        executed_case_count += target.executed_case_count;
+    }
+
+    std::string replay_usefulness = "null";
+    for (const auto& metric : lane.metrics) {
+        if (metric.name == "replay_regression_usefulness") {
+            replay_usefulness = metric.json_value;
+            break;
+        }
+    }
+
+    std::ostringstream output;
+    output << "{"
+           << "\"status\":" << quote(lane.status) << ","
+           << "\"score\":" << json_optional_number(lane.score) << ","
+           << "\"grade\":" << json_optional_string(lane.grade) << ","
+           << "\"summary\":" << quote(lane.summary) << ","
+           << "\"would_fail_gate\":" << json_bool(lane.would_fail_gate) << ","
+           << "\"replay_regression_usefulness\":" << replay_usefulness << ","
+           << "\"target_count\":" << json_int(static_cast<int>(fuzz_report.targets.size())) << ","
+           << "\"corpus_file_count\":" << json_int(corpus_file_count) << ","
+           << "\"replay_case_count\":" << json_int(replay_case_count) << ","
+           << "\"replay_case_pass_count\":" << json_int(replay_case_pass_count) << ","
+           << "\"generated_case_count\":" << json_int(generated_case_count) << ","
+           << "\"executed_case_count\":" << json_int(executed_case_count) << ","
+           << "\"reached_source_file_count\":" << json_int(static_cast<int>(fuzz_coverage.reached_files.size()))
+           << ","
+           << "\"reached_source_files\":" << json_string_array(fuzz_coverage.reached_files) << ","
+           << "\"targets\":" << fuzz_targets_json(fuzz_report) << "}\n";
     return output.str();
 }
 
@@ -2438,11 +3028,31 @@ std::string grade_text(const Lane& lane) {
 
 std::string html_for_report(const std::string& overall_score,
                             const std::string& overall_grade,
+                            const std::string& overall_status,
                             const std::string& overall_summary,
                             const bool overall_would_fail,
                             const std::vector<Lane>& lanes,
+                            const SourceAnalysis& analysis,
+                            const JUnitMetrics& dynamic_junit,
+                            const FuzzReport& fuzz_report,
+                            const CoverageReport& fuzz_coverage,
+                            const std::vector<ToolAvailability>& tools,
                             const std::string& history_label,
-                            const fs::path& source_root) {
+                            const std::string& known_gaps,
+                            const std::string& planned_deep_checks) {
+    int corpus_file_count = 0;
+    int replay_case_count = 0;
+    int replay_case_pass_count = 0;
+    int generated_case_count = 0;
+    int executed_case_count = 0;
+    for (const auto& target : fuzz_report.targets) {
+        corpus_file_count += target.corpus_file_count;
+        replay_case_count += target.replay_case_count;
+        replay_case_pass_count += target.replay_case_pass_count;
+        generated_case_count += target.generated_case_count;
+        executed_case_count += target.executed_case_count;
+    }
+
     std::ostringstream html;
     html << "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
          << "<title>SaferCpp Quality Report</title>"
@@ -2457,9 +3067,26 @@ std::string html_for_report(const std::string& overall_score,
          << "</style></head><body>";
     html << "<section class=\"hero\"><h1>SaferCpp Quality Report</h1>"
          << "<p>Overall advisory score: <strong>" << overall_score << "</strong> (<strong>" << overall_grade
-         << "</strong>)</p><p>" << html_escape(overall_summary) << "</p><p><strong>Would fail a gate:</strong> "
+         << "</strong>)</p><p><strong>Status:</strong> " << html_escape(overall_status)
+         << "</p><p>" << html_escape(overall_summary) << "</p><p><strong>Would fail a gate:</strong> "
          << (overall_would_fail ? "yes" : "no") << "</p><p>History label: <code>" << html_escape(history_label)
          << "</code></p><p><a href=\"score-summary.png\">Score Chart</a></p></section>";
+    html << "<section class=\"grid\">"
+         << "<article class=\"card\"><h2>Operator Summary</h2><p><strong>Tests:</strong> " << dynamic_junit.tests
+         << " executed, " << dynamic_junit.failures << " failed, " << dynamic_junit.skipped
+         << " skipped.</p><p><strong>Adversarial evidence:</strong> corpus " << corpus_file_count << ", generated "
+         << generated_case_count << ", executed " << executed_case_count << ", replay " << replay_case_pass_count
+         << "/" << replay_case_count << ", reached files " << fuzz_coverage.reached_files.size() << ".</p>"
+         << "<h3>Weakest Lanes</h3>" << summary_list_html(weakest_lanes_json(lanes, 3), "title", "summary")
+         << "<h3>Top Hotspots</h3>" << summary_list_html(top_hotspots_json(analysis, 3), "function", "file")
+         << "</article>"
+         << "<article class=\"card\"><h2>Tool Availability</h2>" << tool_availability_html(tools)
+         << "</article>";
+    if (!fuzz_coverage.reached_files.empty()) {
+        html << "<article class=\"card\"><h2>Reached Production Files</h2>"
+             << string_list_html(fuzz_coverage.reached_files) << "</article>";
+    }
+    html << "</section>";
     html << "<section class=\"grid\">";
     for (const auto& lane : lanes) {
         html << "<article class=\"card\"><div class=\"lane-header\"><h2>" << html_escape(lane.title)
@@ -2477,9 +3104,9 @@ std::string html_for_report(const std::string& overall_score,
         html << "</article>";
     }
     html << "</section><section class=\"footers\"><article class=\"footer\"><h2>Known Gaps</h2>"
-         << footer_items_html(known_gaps_json(lanes), "detail")
+         << footer_items_html(known_gaps, "detail")
          << "</article><article class=\"footer\"><h2>Planned Deep Checks</h2>"
-         << footer_items_html(planned_deep_checks_json(source_root), "notes")
+         << footer_items_html(planned_deep_checks, "notes")
          << "</article></section></body></html>";
     return html.str();
 }
@@ -2748,7 +3375,7 @@ int main(int argc, char** argv) {
 
     Lane buildability = build_buildability_lane(args, metadata, build_info);
     Lane static_correctness = build_static_lane(raw_dir, metadata);
-    Lane dynamic_correctness = build_dynamic_lane(raw_dir, metadata);
+    Lane dynamic_correctness = build_dynamic_lane(raw_dir, args.source_root, metadata);
     Lane adversarial = build_adversarial_lane(raw_dir, args.source_root, metadata);
     Lane coverage = build_coverage_lane(raw_dir, args.source_root);
     Lane complexity = build_complexity_lane(metadata, source_analysis);
@@ -2800,6 +3427,10 @@ int main(int argc, char** argv) {
     const std::string overall_summary = "Advisory quality score with " + std::to_string(degraded_count) +
                                         " degraded routine lanes and " + std::to_string(failed_count) +
                                         " failed routine lanes.";
+    const std::string overall_formula =
+        "12% buildability + 14% static correctness + 14% dynamic correctness + 10% adversarial robustness + "
+        "14% coverage + 12% complexity + 12% clean code + 10% performance + 10% security + 5% documentation + "
+        "5% operational diagnosability";
 
     const CoverageReport runtime_coverage = parse_coverage_report(raw_dir / "coverage.json", args.source_root, true);
     if (runtime_coverage.totals.available) {
@@ -2809,6 +3440,23 @@ int main(int argc, char** argv) {
     if (fuzz_coverage.totals.available) {
         write_text(raw_dir / "fuzz-coverage.xml", coverage_xml(fuzz_coverage.totals));
     }
+    const JUnitMetrics dynamic_junit = parse_junit(raw_dir / "ctest-junit.xml");
+    const FuzzReport fuzz_report = parse_fuzz_report(raw_dir / "fuzz-targets.json");
+    const std::vector<ToolAvailability> tools = build_tool_availability(metadata);
+    const std::string known_gaps = known_gaps_json(lanes);
+    const std::string planned_deep_checks = planned_deep_checks_json(args.source_root);
+    const std::string operator_summary = operator_summary_json(overall_score,
+                                                               overall_grade,
+                                                               overall_status,
+                                                               overall_would_fail,
+                                                               lanes,
+                                                               source_analysis,
+                                                               dynamic_junit,
+                                                               fuzz_report,
+                                                               fuzz_coverage,
+                                                               known_gaps,
+                                                               planned_deep_checks,
+                                                               tools);
 
     std::ostringstream report;
     report << "{";
@@ -2830,7 +3478,7 @@ int main(int argc, char** argv) {
            << "\"status\":" << quote(overall_status) << ","
            << "\"score\":" << format_double(overall_score) << ","
            << "\"grade\":" << quote(overall_grade) << ","
-           << "\"formula\":" << quote("weighted average of routine lanes using configured weights") << ","
+           << "\"formula\":" << quote(overall_formula) << ","
            << "\"summary\":"
            << quote(overall_summary) << ","
            << "\"would_fail_gate\":" << json_bool(overall_would_fail) << "},";
@@ -2843,8 +3491,10 @@ int main(int argc, char** argv) {
         report << lane_json(lanes[index]);
     }
     report << "],";
-    report << "\"known_gaps\":" << known_gaps_json(lanes) << ",";
-    report << "\"planned_deep_checks\":" << planned_deep_checks_json(args.source_root) << ",";
+    report << "\"operator_summary\":" << operator_summary << ",";
+    report << "\"tool_availability\":" << tool_availability_json(tools) << ",";
+    report << "\"known_gaps\":" << known_gaps << ",";
+    report << "\"planned_deep_checks\":" << planned_deep_checks << ",";
     report << "\"artifacts\":" << artifacts_json();
     report << "}\n";
 
@@ -2853,14 +3503,42 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!write_text(args.report_root / "operator-summary.md",
+                    operator_summary_markdown(overall_score,
+                                              overall_grade,
+                                              overall_status,
+                                              overall_would_fail,
+                                              lanes,
+                                              source_analysis,
+                                              dynamic_junit,
+                                              fuzz_report,
+                                              fuzz_coverage,
+                                              tools))) {
+        std::cerr << "Unable to write operator-summary.md\n";
+        return 1;
+    }
+
+    if (!write_text(raw_dir / "adversarial-evidence.json",
+                    adversarial_evidence_json(adversarial, fuzz_report, fuzz_coverage))) {
+        std::cerr << "Unable to write adversarial-evidence.json\n";
+        return 1;
+    }
+
     if (!write_text(args.report_root / "index.html",
                     html_for_report(format_double(overall_score),
                                     overall_grade,
+                                    overall_status,
                                     overall_summary,
                                     overall_would_fail,
                                     lanes,
+                                    source_analysis,
+                                    dynamic_junit,
+                                    fuzz_report,
+                                    fuzz_coverage,
+                                    tools,
                                     args.history_label,
-                                    args.source_root))) {
+                                    known_gaps,
+                                    planned_deep_checks))) {
         std::cerr << "Unable to write index.html\n";
         return 1;
     }

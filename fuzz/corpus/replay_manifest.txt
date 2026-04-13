@@ -1,0 +1,5 @@
+# file|accepted|category|warning-substrings|note
+message.json|accepted|structured||baseline structured payload
+message.txt|accepted|plain-text||baseline plain-text payload
+delimiter_dense.txt|accepted|plain-text|high delimiter density|known interesting delimiter-heavy replay input
+oversized_message.txt|rejected|oversized|message exceeds configured maximum|oversized payload should stay rejected

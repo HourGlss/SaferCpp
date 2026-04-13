@@ -62,10 +62,19 @@ std::optional<AppConfig> load_config_file(const std::filesystem::path& path, std
         config.iterations = *iterations;
     }
     if (const auto max_bytes = match_int(text, "max_message_bytes")) {
+        if (*max_bytes <= 0) {
+            error = "Config validation failed: max_message_bytes must be positive";
+            return std::nullopt;
+        }
         config.max_message_bytes = static_cast<std::size_t>(*max_bytes);
     }
     if (const auto emit_metrics = match_bool(text, "emit_metrics")) {
         config.emit_metrics = *emit_metrics;
+    }
+
+    if (config.service_name.empty()) {
+        error = "Config validation failed: service_name must not be empty";
+        return std::nullopt;
     }
 
     if (config.iterations <= 0) {
@@ -82,4 +91,3 @@ std::optional<AppConfig> load_config_file(const std::filesystem::path& path, std
 }
 
 }  // namespace saferc
-

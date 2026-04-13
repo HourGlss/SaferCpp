@@ -26,6 +26,13 @@ Optional complexity-tool bootstrap helpers:
 When `oclint` is on `PATH`, the complexity lane consumes `reports/latest/raw/oclint-complexity.xml`
 before falling back to the built-in heuristic.
 
+Routine report entrypoints for operators:
+
+- `reports/latest/quality-report.json`
+- `reports/latest/index.html`
+- `reports/latest/operator-summary.md`
+- `reports/latest/raw/adversarial-evidence.json`
+
 ## What The Sample Runtime Does
 
 The sample application accepts a small JSON config, ingests deterministic message payloads,
@@ -35,7 +42,10 @@ records latency and memory observations, and emits a runtime diagnostics bundle 
 Useful executable entrypoints after a build:
 
 - `build/default/bin/saferc_cli`
-- `build/default/bin/saferc_tests`
+- `build/default/bin/saferc_config_tests`
+- `build/default/bin/saferc_ingest_tests`
+- `build/default/bin/saferc_diagnostics_tests`
+- `build/default/bin/saferc_replay_tests`
 - `build/default/bin/saferc_adversarial_smoke`
 - `build/default/bin/saferc_bench`
 - `build/default/bin/quality_reporter`
@@ -50,3 +60,6 @@ Deep checks are intentionally separate from per-commit quality:
 
 The base template does not reject commits for weak scores. It records the evidence and marks
 `would_fail_gate` so derived repositories can enforce stricter policy later.
+
+If a routine tool is missing, the report makes that explicit in both `tool_availability` and
+`known_gaps` instead of leaving operators to infer it from raw stderr artifacts.

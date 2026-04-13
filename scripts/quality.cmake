@@ -85,6 +85,57 @@ function(write_fallback_report)
         "      }\n"
         "    }\n"
         "  ],\n"
+        "  \"operator_summary\": {\n"
+        "    \"overall_score\": 0,\n"
+        "    \"overall_grade\": \"F\",\n"
+        "    \"overall_status\": \"failed\",\n"
+        "    \"would_fail_gate\": true,\n"
+        "    \"weakest_lanes\": [\n"
+        "      {\n"
+        "        \"slug\": \"buildability\",\n"
+        "        \"title\": \"Buildability\",\n"
+        "        \"status\": \"failed\",\n"
+        "        \"score\": 0,\n"
+        "        \"grade\": \"F\",\n"
+        "        \"summary\": \"Report aggregation fell back to CMake because the native reporter was unavailable.\"\n"
+        "      }\n"
+        "    ],\n"
+        "    \"top_hotspots\": [],\n"
+        "    \"test_counts\": {\n"
+        "      \"tests\": 0,\n"
+        "      \"failures\": 0,\n"
+        "      \"skipped\": 0\n"
+        "    },\n"
+        "    \"adversarial_evidence\": {\n"
+        "      \"target_count\": 0,\n"
+        "      \"corpus_file_count\": 0,\n"
+        "      \"replay_case_count\": 0,\n"
+        "      \"replay_case_pass_count\": 0,\n"
+        "      \"generated_case_count\": 0,\n"
+        "      \"executed_case_count\": 0,\n"
+        "      \"reached_source_file_count\": 0,\n"
+        "      \"reached_source_files\": []\n"
+        "    },\n"
+        "    \"degraded_lanes\": [\n"
+        "      {\n"
+        "        \"slug\": \"buildability\",\n"
+        "        \"title\": \"Buildability\",\n"
+        "        \"status\": \"failed\",\n"
+        "        \"score\": 0,\n"
+        "        \"summary\": \"Report aggregation fell back to CMake because the native reporter was unavailable.\"\n"
+        "      }\n"
+        "    ],\n"
+        "    \"known_gaps\": [\n"
+        "      {\n"
+        "        \"slug\": \"reporting\",\n"
+        "        \"title\": \"Native report generator unavailable\",\n"
+        "        \"detail\": \"The canonical helper binary could not be executed; see raw artifacts.\"\n"
+        "      }\n"
+        "    ],\n"
+        "    \"planned_deep_checks\": [],\n"
+        "    \"tool_availability\": []\n"
+        "  },\n"
+        "  \"tool_availability\": [],\n"
         "  \"known_gaps\": [\n"
         "    {\n"
         "      \"slug\": \"reporting\",\n"
@@ -98,6 +149,7 @@ function(write_fallback_report)
         "    \"html\": \"index.html\",\n"
         "    \"png\": \"score-summary.png\",\n"
         "    \"score_chart\": \"score-summary.png\",\n"
+        "    \"operator_summary_markdown\": \"operator-summary.md\",\n"
         "    \"raw_dir\": \"raw\",\n"
         "    \"runtime_dir\": \"runtime\"\n"
         "  }\n"
@@ -107,6 +159,11 @@ function(write_fallback_report)
         "${QUALITY_REPORT_ROOT}/index.html"
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>SaferCpp Quality Report</title></head><body><h1>SaferCpp Quality Report</h1><p>The native report generator was unavailable. Inspect <code>reports/latest/raw/</code>.</p></body></html>\n"
     )
+    file(WRITE
+        "${QUALITY_REPORT_ROOT}/operator-summary.md"
+        "# SaferCpp Quality Summary\n\n- Overall: 0.00 F (`failed`, would_fail_gate=true)\n- Weakest lanes: Buildability 0.00/100 F\n- Known gap: native quality_reporter did not build or run; inspect reports/latest/raw/\n"
+    )
+    file(WRITE "${QUALITY_RAW_DIR}/adversarial-evidence.json" "{\n  \"status\": \"unavailable\"\n}\n")
     file(WRITE "${QUALITY_REPORT_ROOT}/score-summary.png" "")
 endfunction()
 
@@ -241,7 +298,12 @@ else()
 endif()
 
 set(QUALITY_CLI_EXE "${QUALITY_BUILD_DIR}/bin/saferc_cli${QUALITY_EXE_SUFFIX}")
-set(QUALITY_TESTS_EXE "${QUALITY_BUILD_DIR}/bin/saferc_tests${QUALITY_EXE_SUFFIX}")
+set(QUALITY_TEST_EXES
+    "${QUALITY_BUILD_DIR}/bin/saferc_config_tests${QUALITY_EXE_SUFFIX}"
+    "${QUALITY_BUILD_DIR}/bin/saferc_ingest_tests${QUALITY_EXE_SUFFIX}"
+    "${QUALITY_BUILD_DIR}/bin/saferc_diagnostics_tests${QUALITY_EXE_SUFFIX}"
+    "${QUALITY_BUILD_DIR}/bin/saferc_replay_tests${QUALITY_EXE_SUFFIX}"
+)
 set(QUALITY_FUZZ_EXE "${QUALITY_BUILD_DIR}/bin/saferc_adversarial_smoke${QUALITY_EXE_SUFFIX}")
 set(QUALITY_BENCH_EXE "${QUALITY_BUILD_DIR}/bin/saferc_bench${QUALITY_EXE_SUFFIX}")
 set(QUALITY_REPORTER_EXE "${QUALITY_BUILD_DIR}/bin/quality_reporter${QUALITY_EXE_SUFFIX}")
@@ -251,7 +313,7 @@ if(EXISTS "${QUALITY_CLI_EXE}")
         QUALITY_SMOKE_EXIT
         "${QUALITY_RAW_DIR}/app-smoke-stdout.txt"
         "${QUALITY_RAW_DIR}/app-smoke-stderr.txt"
-        "${CMAKE_COMMAND}" -E env "LLVM_PROFILE_FILE=${QUALITY_RAW_DIR}/coverage-smoke.profraw" "${QUALITY_CLI_EXE}"
+        "${CMAKE_COMMAND}" -E env "LLVM_PROFILE_FILE=${QUALITY_RAW_DIR}/coverage-smoke-%p.profraw" "${QUALITY_CLI_EXE}"
         --config "${QUALITY_SOURCE_ROOT}/config/default.json"
         --diagnostics-dir "${QUALITY_RUNTIME_DIR}"
         --iterations 25
@@ -260,12 +322,19 @@ else()
     write_placeholder("${QUALITY_RAW_DIR}/app-smoke-stdout.txt" "${QUALITY_RAW_DIR}/app-smoke-stderr.txt" "Smoke binary was not available.")
 endif()
 
-if(EXISTS "${QUALITY_TESTS_EXE}")
+set(QUALITY_HAS_TEST_BINARY 0)
+foreach(QUALITY_TEST_EXE IN LISTS QUALITY_TEST_EXES)
+    if(EXISTS "${QUALITY_TEST_EXE}")
+        set(QUALITY_HAS_TEST_BINARY 1)
+    endif()
+endforeach()
+
+if(QUALITY_HAS_TEST_BINARY)
     run_capture(
         QUALITY_TESTS_EXIT
         "${QUALITY_RAW_DIR}/ctest-stdout.txt"
         "${QUALITY_RAW_DIR}/ctest-stderr.txt"
-        "${CMAKE_COMMAND}" -E env "LLVM_PROFILE_FILE=${QUALITY_RAW_DIR}/coverage-tests.profraw" "${CMAKE_CTEST_COMMAND}"
+        "${CMAKE_COMMAND}" -E env "LLVM_PROFILE_FILE=${QUALITY_RAW_DIR}/coverage-tests-%p.profraw" "${CMAKE_CTEST_COMMAND}"
         --test-dir "${QUALITY_BUILD_DIR}"
         -C "${QUALITY_BUILD_CONFIGURATION}"
         -R saferc.unit
@@ -281,7 +350,7 @@ if(EXISTS "${QUALITY_FUZZ_EXE}")
         QUALITY_FUZZ_EXIT
         "${QUALITY_RAW_DIR}/fuzz-stdout.txt"
         "${QUALITY_RAW_DIR}/fuzz-stderr.txt"
-        "${CMAKE_COMMAND}" -E env "LLVM_PROFILE_FILE=${QUALITY_RAW_DIR}/coverage-fuzz.profraw" "${QUALITY_FUZZ_EXE}"
+        "${CMAKE_COMMAND}" -E env "LLVM_PROFILE_FILE=${QUALITY_RAW_DIR}/coverage-fuzz-%p.profraw" "${QUALITY_FUZZ_EXE}"
         --corpus "${QUALITY_SOURCE_ROOT}/fuzz/corpus"
         --report "${QUALITY_RAW_DIR}/fuzz-targets.json"
     )
@@ -448,22 +517,40 @@ else()
     )
 endif()
 
-if(EXISTS "${QUALITY_RAW_DIR}/coverage-smoke.profraw")
-    file(COPY_FILE "${QUALITY_RAW_DIR}/coverage-smoke.profraw" "${QUALITY_RAW_DIR}/coverage.profraw")
-elseif(EXISTS "${QUALITY_RAW_DIR}/coverage-tests.profraw")
-    file(COPY_FILE "${QUALITY_RAW_DIR}/coverage-tests.profraw" "${QUALITY_RAW_DIR}/coverage.profraw")
+file(GLOB QUALITY_SMOKE_PROFRAW "${QUALITY_RAW_DIR}/coverage-smoke-*.profraw")
+file(GLOB QUALITY_TEST_PROFRAW "${QUALITY_RAW_DIR}/coverage-tests-*.profraw")
+file(GLOB QUALITY_FUZZ_PROFRAW "${QUALITY_RAW_DIR}/coverage-fuzz-*.profraw")
+
+if(QUALITY_SMOKE_PROFRAW)
+    list(GET QUALITY_SMOKE_PROFRAW 0 QUALITY_FIRST_SMOKE_PROFRAW)
+    file(COPY_FILE "${QUALITY_FIRST_SMOKE_PROFRAW}" "${QUALITY_RAW_DIR}/coverage.profraw")
+elseif(QUALITY_TEST_PROFRAW)
+    list(GET QUALITY_TEST_PROFRAW 0 QUALITY_FIRST_TEST_PROFRAW)
+    file(COPY_FILE "${QUALITY_FIRST_TEST_PROFRAW}" "${QUALITY_RAW_DIR}/coverage.profraw")
 endif()
 
-if(LLVM_PROFDATA_EXE AND LLVM_COV_EXE AND EXISTS "${QUALITY_RAW_DIR}/coverage-tests.profraw" AND EXISTS "${QUALITY_RAW_DIR}/coverage-smoke.profraw")
+if(QUALITY_FUZZ_PROFRAW)
+    list(GET QUALITY_FUZZ_PROFRAW 0 QUALITY_FIRST_FUZZ_PROFRAW)
+    file(COPY_FILE "${QUALITY_FIRST_FUZZ_PROFRAW}" "${QUALITY_RAW_DIR}/fuzz-coverage.profraw")
+endif()
+
+if(LLVM_PROFDATA_EXE AND LLVM_COV_EXE AND QUALITY_TEST_PROFRAW AND QUALITY_SMOKE_PROFRAW)
+    set(QUALITY_RUNTIME_PROFILES ${QUALITY_TEST_PROFRAW} ${QUALITY_SMOKE_PROFRAW})
     execute_process(
-        COMMAND "${LLVM_PROFDATA_EXE}" merge -sparse "${QUALITY_RAW_DIR}/coverage-tests.profraw" "${QUALITY_RAW_DIR}/coverage-smoke.profraw" -o "${QUALITY_RAW_DIR}/coverage.profdata"
+        COMMAND "${LLVM_PROFDATA_EXE}" merge -sparse ${QUALITY_RUNTIME_PROFILES} -o "${QUALITY_RAW_DIR}/coverage.profdata"
         RESULT_VARIABLE QUALITY_COVERAGE_MERGE_EXIT
         OUTPUT_QUIET
         ERROR_FILE "${QUALITY_RAW_DIR}/coverage-profdata-stderr.txt"
     )
     if(QUALITY_COVERAGE_MERGE_EXIT EQUAL 0)
+        set(QUALITY_COVERAGE_OBJECTS "${QUALITY_CLI_EXE}")
+        foreach(QUALITY_TEST_EXE IN LISTS QUALITY_TEST_EXES)
+            if(EXISTS "${QUALITY_TEST_EXE}")
+                list(APPEND QUALITY_COVERAGE_OBJECTS "-object=${QUALITY_TEST_EXE}")
+            endif()
+        endforeach()
         execute_process(
-            COMMAND "${LLVM_COV_EXE}" export --summary-only "--instr-profile=${QUALITY_RAW_DIR}/coverage.profdata" "${QUALITY_CLI_EXE}" "-object=${QUALITY_TESTS_EXE}"
+            COMMAND "${LLVM_COV_EXE}" export --summary-only "--instr-profile=${QUALITY_RAW_DIR}/coverage.profdata" ${QUALITY_COVERAGE_OBJECTS}
             RESULT_VARIABLE QUALITY_COVERAGE_EXPORT_EXIT
             OUTPUT_FILE "${QUALITY_RAW_DIR}/coverage.json"
             ERROR_FILE "${QUALITY_RAW_DIR}/coverage-stderr.txt"
@@ -471,9 +558,9 @@ if(LLVM_PROFDATA_EXE AND LLVM_COV_EXE AND EXISTS "${QUALITY_RAW_DIR}/coverage-te
     endif()
 endif()
 
-if(LLVM_PROFDATA_EXE AND LLVM_COV_EXE AND EXISTS "${QUALITY_RAW_DIR}/coverage-fuzz.profraw")
+if(LLVM_PROFDATA_EXE AND LLVM_COV_EXE AND QUALITY_FUZZ_PROFRAW)
     execute_process(
-        COMMAND "${LLVM_PROFDATA_EXE}" merge -sparse "${QUALITY_RAW_DIR}/coverage-fuzz.profraw" -o "${QUALITY_RAW_DIR}/fuzz-coverage.profdata"
+        COMMAND "${LLVM_PROFDATA_EXE}" merge -sparse ${QUALITY_FUZZ_PROFRAW} -o "${QUALITY_RAW_DIR}/fuzz-coverage.profdata"
         RESULT_VARIABLE QUALITY_FUZZ_COVERAGE_MERGE_EXIT
         OUTPUT_QUIET
         ERROR_FILE "${QUALITY_RAW_DIR}/fuzz-coverage-profdata-stderr.txt"

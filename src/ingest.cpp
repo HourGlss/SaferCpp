@@ -71,13 +71,15 @@ std::vector<std::string> generated_adversarial_inputs(const std::size_t max_byte
     std::vector<std::string> cases;
     cases.emplace_back("");
     cases.emplace_back("{}");
+    cases.emplace_back(std::string(max_bytes > 1 ? max_bytes - 1 : max_bytes, 'C'));
     cases.emplace_back(std::string(max_bytes, 'A'));
     cases.emplace_back(std::string(max_bytes + 8, 'B'));
     cases.emplace_back(std::string("cmd=alpha\x00omega", 15));
+    cases.emplace_back("type=telemetry,id=burst-001,value=7");
     cases.emplace_back(",,,,::::,,,,::::");
+    cases.emplace_back("cmd=../../../../tmp/report");
     cases.emplace_back(R"({"type":"telemetry","payload":[1,2,3,4,5]})");
     return cases;
 }
 
 }  // namespace saferc
-

@@ -75,14 +75,52 @@ target_link_libraries(src_smoke_cli PRIVATE saferc_core)
 set_target_properties(src_smoke_cli PROPERTIES OUTPUT_NAME saferc_cli)
 
 if(BUILD_TESTING AND SAFERC_ENABLE_TESTS)
-    add_executable(saferc_tests tests/runtime_tests.cpp)
-    target_link_libraries(saferc_tests PRIVATE saferc_core)
-    add_test(NAME saferc.unit COMMAND saferc_tests)
+    set(SAFERC_TEST_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/tests)
+
+    add_executable(saferc_config_tests tests/config_tests.cpp)
+    add_executable(saferc_ingest_tests tests/ingest_tests.cpp)
+    add_executable(saferc_diagnostics_tests tests/diagnostics_tests.cpp)
+    add_executable(saferc_replay_tests tests/replay_tests.cpp)
+
+    foreach(target IN ITEMS
+            saferc_config_tests
+            saferc_ingest_tests
+            saferc_diagnostics_tests
+            saferc_replay_tests)
+        target_link_libraries(${target} PRIVATE saferc_core)
+        target_include_directories(${target} PRIVATE ${SAFERC_TEST_INCLUDE_DIR})
+    endforeach()
+
+    add_test(NAME saferc.unit.config.default-load COMMAND saferc_config_tests --case default-load)
+    add_test(NAME saferc.unit.config.missing-file COMMAND saferc_config_tests --case missing-file)
+    add_test(NAME saferc.unit.config.invalid-iterations COMMAND saferc_config_tests --case invalid-iterations)
+    add_test(NAME saferc.unit.config.invalid-max-bytes COMMAND saferc_config_tests --case invalid-max-bytes)
+    add_test(NAME saferc.unit.config.negative-max-bytes COMMAND saferc_config_tests --case negative-max-bytes)
+
+    add_test(NAME saferc.unit.ingest.canonical-structured COMMAND saferc_ingest_tests --case canonical-structured)
+    add_test(NAME saferc.unit.ingest.empty-message COMMAND saferc_ingest_tests --case empty-message)
+    add_test(NAME saferc.unit.ingest.max-boundary COMMAND saferc_ingest_tests --case max-boundary)
+    add_test(NAME saferc.unit.ingest.oversized COMMAND saferc_ingest_tests --case oversized)
+    add_test(NAME saferc.unit.ingest.binary COMMAND saferc_ingest_tests --case binary)
+    add_test(NAME saferc.unit.ingest.delimiter-warning COMMAND saferc_ingest_tests --case delimiter-warning)
+
+    add_test(NAME saferc.unit.diagnostics.smoke-session-metrics COMMAND saferc_diagnostics_tests --case smoke-session-metrics)
+    add_test(NAME saferc.unit.diagnostics.runtime-bundle-written COMMAND saferc_diagnostics_tests --case runtime-bundle-written)
+    add_test(NAME saferc.unit.diagnostics.runtime-bundle-fields COMMAND saferc_diagnostics_tests --case runtime-bundle-fields)
+    add_test(NAME saferc.unit.diagnostics.benchmark-json-written COMMAND saferc_diagnostics_tests --case benchmark-json-written)
+
+    add_test(NAME saferc.unit.replay.manifest-loads COMMAND saferc_replay_tests --case manifest-loads)
+    add_test(NAME saferc.unit.replay.message-json COMMAND saferc_replay_tests --case message-json)
+    add_test(NAME saferc.unit.replay.message-text COMMAND saferc_replay_tests --case message-text)
+    add_test(NAME saferc.unit.replay.delimiter-dense COMMAND saferc_replay_tests --case delimiter-dense)
+    add_test(NAME saferc.unit.replay.oversized-message COMMAND saferc_replay_tests --case oversized-message)
+    add_test(NAME saferc.unit.replay.full-corpus COMMAND saferc_replay_tests --case full-corpus)
 endif()
 
 if(SAFERC_ENABLE_FUZZ)
     add_executable(saferc_adversarial_smoke fuzz/adversarial_smoke.cpp)
     target_link_libraries(saferc_adversarial_smoke PRIVATE saferc_core)
+    target_include_directories(saferc_adversarial_smoke PRIVATE ${CMAKE_SOURCE_DIR}/tests)
     add_test(
         NAME saferc.adversarial
         COMMAND saferc_adversarial_smoke --corpus ${CMAKE_SOURCE_DIR}/fuzz/corpus
