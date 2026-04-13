@@ -15,6 +15,8 @@ ctest --preset default
 ```
 
 ```bash
+./init-linux.sh
+eval "$(./init-linux.sh --print-env)"
 cmake --preset default
 cmake --build --preset default
 ctest --preset default
@@ -104,6 +106,7 @@ Operators should not need to read the source to understand a run:
 
 Optional tool bootstrap helpers:
 
+- `./init-linux.sh`
 - `./scripts/install-oclint.sh`
 - `.\scripts\install-oclint.ps1`
 

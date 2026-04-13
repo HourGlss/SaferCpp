@@ -1,5 +1,28 @@
 # Usage
 
+## Linux Environment Bootstrap
+
+For a Linux machine that does not already have the routine toolchain installed:
+
+```bash
+./init-linux.sh
+eval "$(./init-linux.sh --print-env)"
+```
+
+That bootstrap path installs the routine-quality toolchain mirrored by CI:
+
+- CMake and Ninja
+- Clang, clang-tidy, clang-format, LLVM, and LLD
+- Doxygen
+- Git, curl, and CA certificates
+- Go plus `osv-scanner`
+
+Optional flags:
+
+- `./init-linux.sh --deep`
+- `./init-linux.sh --with-oclint`
+- `./init-linux.sh --package-manager apt`
+
 ## Canonical Commands
 
 Routine local flow:
@@ -20,6 +43,7 @@ cmake -P scripts/quality.cmake
 
 Optional complexity-tool bootstrap helpers:
 
+- `./init-linux.sh`
 - `./scripts/install-oclint.sh`
 - `.\scripts\install-oclint.ps1`
 
